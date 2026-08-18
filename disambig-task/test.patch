@@ -1,0 +1,372 @@
+diff --git a/tests/test_union_keysets_4b91e2.py b/tests/test_union_keysets_4b91e2.py
+new file mode 100644
+index 0000000..20f9f76
+--- /dev/null
++++ b/tests/test_union_keysets_4b91e2.py
+@@ -0,0 +1,157 @@
++"""Tests for disambiguating unions by the whole set of keys a payload carries."""
++
++from typing import Union
++
++import pytest
++from attrs import define, field
++
++from cattrs import Converter
++from cattrs.gen import make_dict_structure_fn, override
++
++
++@define
++class XY:
++    x: int
++    y: int
++
++
++@define
++class XZ:
++    x: int
++    z: int
++
++
++@define
++class YZ:
++    y: int
++    z: int
++
++
++def test_pairwise_shared_fields():
++    """No field is unique to any member, yet every payload names exactly one."""
++    converter = Converter()
++    union = Union[XY, XZ, YZ]
++
++    assert converter.structure({"x": 1, "y": 2}, union) == XY(1, 2)
++    assert converter.structure({"x": 1, "z": 2}, union) == XZ(1, 2)
++    assert converter.structure({"y": 1, "z": 2}, union) == YZ(1, 2)
++
++
++def test_four_members():
++    """The reading holds however many members the union has."""
++
++    @define
++    class XW:
++        x: int
++        w: int
++
++    converter = Converter()
++    union = Union[XY, XZ, YZ, XW]
++
++    assert converter.structure({"x": 1, "w": 2}, union) == XW(1, 2)
++    assert converter.structure({"y": 1, "z": 2}, union) == YZ(1, 2)
++
++
++def test_a_default_rules_nothing_out():
++    """A field with a default is one the member does not always carry."""
++
++    @define
++    class Loose:
++        x: int
++        y: int
++        opt: int = 0
++
++    converter = Converter()
++    union = Union[Loose, XZ, YZ]
++
++    # 'opt' is absent, which cannot rule Loose out.
++    assert converter.structure({"x": 1, "y": 2}, union) == Loose(1, 2)
++    assert converter.structure({"x": 1, "y": 2, "opt": 3}, union) == Loose(1, 2, 3)
++    assert converter.structure({"x": 1, "z": 2}, union) == XZ(1, 2)
++
++
++def test_renamed_keys_are_compared():
++    """It is the renamed keys that are read, not the field names."""
++
++    @define
++    class Renamed:
++        x: int
++        secret: int
++
++    converter = Converter()
++    converter.register_structure_hook(
++        Renamed, make_dict_structure_fn(Renamed, converter, secret=override(rename="z"))
++    )
++    union = Union[XY, Renamed, YZ]
++
++    assert converter.structure({"x": 1, "z": 2}, union) == Renamed(1, 2)
++    assert converter.structure({"x": 1, "y": 2}, union) == XY(1, 2)
++    assert converter.structure({"y": 1, "z": 2}, union) == YZ(1, 2)
++
++
++def test_omitted_fields_are_not_keys():
++    """A field left out of the payload is not one the member declares."""
++
++    @define
++    class Omitting:
++        x: int
++        y: int
++        hidden: int = 0
++
++    converter = Converter()
++    converter.register_structure_hook(
++        Omitting,
++        make_dict_structure_fn(Omitting, converter, hidden=override(omit=True)),
++    )
++    union = Union[Omitting, XZ, YZ]
++
++    assert converter.structure({"x": 1, "y": 2}, union) == Omitting(1, 2)
++
++    # Without the omission 'hidden' would be a key Omitting declares.
++    with pytest.raises(ValueError):
++        converter.structure({"x": 1, "y": 2, "hidden": 3}, union)
++
++
++class TestRefusal:
++    """A union no payload can make ambiguous has to produce a hook."""
++
++    def test_decidable_union_is_not_refused(self):
++        """A union no payload can make ambiguous has to produce a hook."""
++        assert Converter().get_structure_hook(Union[XY, XZ, YZ]) is not None
++
++
++class TestRuntimeErrors:
++    """A payload that names no member is an error rather than a guess."""
++
++    def test_key_no_member_declares(self):
++        converter = Converter()
++        with pytest.raises(ValueError):
++            converter.structure({"x": 1, "y": 2, "surprise": 3}, Union[XY, XZ, YZ])
++
++    def test_missing_an_always_present_key(self):
++        converter = Converter()
++        with pytest.raises(ValueError):
++            converter.structure({"x": 1}, Union[XY, XZ, YZ])
++
++    def test_empty_payload(self):
++        converter = Converter()
++        with pytest.raises(ValueError):
++            converter.structure({}, Union[XY, XZ, YZ])
++
++
++def test_kw_only_and_factory_defaults():
++    """Whether a key is always carried follows the field's default, not its kind."""
++
++    @define
++    class WithFactory:
++        x: int
++        y: int
++        items: list = field(factory=list)
++
++    converter = Converter()
++    union = Union[WithFactory, XZ, YZ]
++
++    assert converter.structure({"x": 1, "y": 2}, union) == WithFactory(1, 2)
++    assert converter.structure({"x": 1, "y": 2, "items": [3]}, union) == WithFactory(
++        1, 2, [3]
++    )
+diff --git a/tests/test_union_guards_4b91e2.py b/tests/test_union_guards_4b91e2.py
+new file mode 100644
+index 0000000..f6ac296
+--- /dev/null
++++ b/tests/test_union_guards_4b91e2.py
+@@ -0,0 +1,92 @@
++"""Unions that already worked must keep resolving exactly as they do now."""
++
++from typing import Literal, Union
++
++import pytest
++from attrs import define
++
++from cattrs import Converter
++
++
++class TestUnchanged:
++    """The unions that already work keep working."""
++
++    def test_literal_discrimination(self):
++        @define
++        class Cat:
++            kind: Literal["cat"]
++            shared: int
++
++        @define
++        class Dog:
++            kind: Literal["dog"]
++            shared: int
++
++        converter = Converter()
++        union = Union[Cat, Dog]
++
++        assert converter.structure({"kind": "cat", "shared": 1}, union) == Cat("cat", 1)
++        assert converter.structure({"kind": "dog", "shared": 1}, union) == Dog("dog", 1)
++
++    def test_unique_field_discrimination(self):
++        @define
++        class HasA:
++            a: int
++
++        @define
++        class HasB:
++            b: int
++
++        converter = Converter()
++        union = Union[HasA, HasB]
++
++        assert converter.structure({"a": 1}, union) == HasA(1)
++        assert converter.structure({"b": 1}, union) == HasB(1)
++
++    def test_unique_field_wins_over_extra_keys(self):
++        """A member with a unique field is still recognized by it."""
++
++        @define
++        class Unique:
++            marker: int
++            common: int = 0
++
++        @define
++        class Other:
++            common: int
++            different: int = 0
++
++        converter = Converter()
++        assert converter.structure({"marker": 1}, Union[Unique, Other]) == Unique(1)
++
++
++class TestStillRefused:
++    """A union a payload can be read two ways in is still refused."""
++
++    def test_a_payload_readable_two_ways(self):
++        @define
++        class Bare:
++            x: int
++
++        @define
++        class Extended:
++            x: int
++            y: int = 0
++
++        with pytest.raises(TypeError) as exc_info:
++            Converter().get_structure_hook(Union[Bare, Extended])
++
++        message = str(exc_info.value)
++        assert "Bare" in message and "Extended" in message
++
++    def test_members_declaring_the_same_keys(self):
++        @define
++        class First:
++            x: int
++
++        @define
++        class Second:
++            x: int
++
++        with pytest.raises(TypeError):
++            Converter().get_structure_hook(Union[First, Second])
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..a073f95
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,105 @@
++#!/usr/bin/env bash
++set -u
++set -o pipefail
++
++MODE=""
++OUTPUT_PATH=""
++
++set_mode() {
++  if [[ $# -ne 1 ]]; then
++    echo "Mode must be exactly one of: base, new" >&2
++    exit 2
++  fi
++
++  case "$1" in
++    base|new)
++      ;;
++    *)
++      echo "Mode must be exactly one of: base, new" >&2
++      exit 2
++      ;;
++  esac
++
++  if [[ -n "$MODE" ]]; then
++    echo "Mode was provided more than once" >&2
++    exit 2
++  fi
++
++  MODE="$1"
++}
++
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --mode)
++      if [[ $# -lt 2 ]]; then
++        echo "--mode requires an argument" >&2
++        exit 2
++      fi
++      set_mode "$2"
++      shift 2
++      ;;
++    --output_path)
++      if [[ $# -lt 2 ]]; then
++        echo "--output_path requires an argument" >&2
++        exit 2
++      fi
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    base|new)
++      set_mode "$1"
++      shift
++      ;;
++    *)
++      echo "Unknown argument: $1" >&2
++      exit 2
++      ;;
++  esac
++done
++
++if [[ -z "$MODE" ]]; then
++  echo "Mode is required: base or new" >&2
++  exit 2
++fi
++
++if [[ -z "$OUTPUT_PATH" ]]; then
++  echo "--output_path is required" >&2
++  exit 2
++fi
++
++export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}src"
++
++status=0
++
++case "$MODE" in
++  base)
++    python -m pytest \
++      tests/test_gen_dict.py \
++      tests/test_gen_dict_563.py \
++      tests/test_gen_collections.py \
++      tests/test_typeddicts.py \
++      tests/test_annotated_overrides.py \
++      tests/test_disambiguators.py \
++      tests/strategies/test_tagged_unions.py \
++      tests/test_unions.py \
++      tests/test_dataclasses.py \
++      tests/test_generics.py \
++      tests/test_generics_nested.py \
++      tests/test_recursive.py \
++      tests/test_copy.py \
++      tests/strategies/test_include_subclasses.py \
++      tests/test_union_guards_4b91e2.py \
++      --junitxml="$OUTPUT_PATH" || status=$?
++    ;;
++  new)
++    python -m pytest \
++      tests/test_union_keysets_4b91e2.py \
++      --junitxml="$OUTPUT_PATH" || status=$?
++    ;;
++  *)
++    echo "Unknown mode: $MODE" >&2
++    exit 2
++    ;;
++esac
++
++exit "$status"

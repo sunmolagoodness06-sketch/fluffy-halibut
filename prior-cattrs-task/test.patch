@@ -1,0 +1,1267 @@
+diff --git a/tests/test_flatten_8cc26d.py b/tests/test_flatten_8cc26d.py
+new file mode 100644
+index 0000000..1ada3c5
+--- /dev/null
++++ b/tests/test_flatten_8cc26d.py
+@@ -0,0 +1,1152 @@
++"""Tests for the `flatten` attribute override."""
++
++from dataclasses import dataclass
++from typing import Annotated, Generic, NotRequired, TypedDict, TypeVar, Union
++
++import pytest
++from attrs import define, field, resolve_types
++
++from cattrs import Converter
++from cattrs.errors import ClassValidationError, ForbiddenExtraKeysError
++from cattrs.gen import make_dict_structure_fn, make_dict_unstructure_fn, override
++from cattrs.gen.typeddicts import make_dict_structure_fn as make_td_structure_fn
++from cattrs.gen.typeddicts import make_dict_unstructure_fn as make_td_unstructure_fn
++from cattrs.strategies import configure_tagged_union
++
++T = TypeVar("T")
++
++
++@define
++class Coordinates:
++    lat: float
++    lng: float
++
++
++@define
++class City:
++    coordinates: Coordinates
++    name: str
++
++
++def test_explicit_override(genconverter: Converter):
++    """`flatten` works when passed to the generators directly."""
++    genconverter.register_unstructure_hook(
++        City,
++        make_dict_unstructure_fn(
++            City, genconverter, coordinates=override(flatten=True)
++        ),
++    )
++    genconverter.register_structure_hook(
++        City,
++        make_dict_structure_fn(City, genconverter, coordinates=override(flatten=True)),
++    )
++
++    instance = City(Coordinates(1.0, 2.0), "Zagreb")
++    payload = {"lat": 1.0, "lng": 2.0, "name": "Zagreb"}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, City) == instance
++
++
++def test_annotated_override(genconverter: Converter):
++    """`flatten` works through `Annotated`."""
++
++    @define
++    class A:
++        coordinates: Annotated[Coordinates, override(flatten=True)]
++        name: str
++
++    instance = A(Coordinates(1.0, 2.0), "Zagreb")
++    payload = {"lat": 1.0, "lng": 2.0, "name": "Zagreb"}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, A) == instance
++
++
++def test_dataclasses(genconverter: Converter):
++    """`flatten` works for dataclasses."""
++
++    @dataclass
++    class Inner:
++        a: int
++
++    @dataclass
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        b: int
++
++    assert genconverter.unstructure(Outer(Inner(1), 2)) == {"a": 1, "b": 2}
++    assert genconverter.structure({"a": 1, "b": 2}, Outer) == Outer(Inner(1), 2)
++
++
++def test_recursive_flattening(genconverter: Converter):
++    """A flattened class may flatten fields of its own."""
++
++    @define
++    class Innermost:
++        a: int
++
++    @define
++    class Middle:
++        innermost: Annotated[Innermost, override(flatten=True)]
++        b: int
++
++    @define
++    class Outer:
++        middle: Annotated[Middle, override(flatten=True)]
++        c: int
++
++    instance = Outer(Middle(Innermost(1), 2), 3)
++    payload = {"a": 1, "b": 2, "c": 3}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, Outer) == instance
++
++
++def test_flattening_does_not_leak(genconverter: Converter):
++    """A class with a flattened field is still nested when it isn't flattened itself."""
++
++    @define
++    class Inner:
++        a: int
++
++    @define
++    class Middle:
++        inner: Annotated[Inner, override(flatten=True)]
++        b: int
++
++    @define
++    class Outer:
++        middle: Middle
++        c: int
++
++    instance = Outer(Middle(Inner(1), 2), 3)
++    payload = {"middle": {"a": 1, "b": 2}, "c": 3}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, Outer) == instance
++
++
++def test_renames_inside_flattened_classes(genconverter: Converter):
++    """Renames of the flattened class' own fields are honored."""
++
++    @define
++    class Inner:
++        a: Annotated[int, override(rename="A")]
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        b: int
++
++    assert genconverter.unstructure(Outer(Inner(1), 2)) == {"A": 1, "b": 2}
++    assert genconverter.structure({"A": 1, "b": 2}, Outer) == Outer(Inner(1), 2)
++
++
++def test_generic_flattening(genconverter: Converter):
++    """Type arguments are substituted through every level of flattening."""
++
++    @define
++    class Innermost(Generic[T]):
++        v: T
++
++    @define
++    class Middle(Generic[T]):
++        innermost: Innermost[T]
++        m: int
++
++    @define
++    class Top(Generic[T]):
++        middle: Middle[T]
++        o: str
++
++    for cl, fieldname in ((Middle, "innermost"), (Top, "middle")):
++        genconverter.register_structure_hook_factory(
++            lambda t, cl=cl: getattr(t, "__origin__", t) is cl,
++            lambda t, fieldname=fieldname: make_dict_structure_fn(
++                t, genconverter, **{fieldname: override(flatten=True)}
++            ),
++        )
++        genconverter.register_unstructure_hook_factory(
++            lambda t, cl=cl: getattr(t, "__origin__", t) is cl,
++            lambda t, fieldname=fieldname: make_dict_unstructure_fn(
++                t, genconverter, **{fieldname: override(flatten=True)}
++            ),
++        )
++
++    instance = Top(Middle(Innermost(1), 2), "x")
++    payload = {"v": 1, "m": 2, "o": "x"}
++
++    assert genconverter.unstructure(instance, unstructure_as=Top[int]) == payload
++    # The payload carries a string, so the type argument has to reach the field.
++    structured = genconverter.structure({"v": "1", "m": 2, "o": "x"}, Top[int])
++    assert structured == instance
++    assert type(structured.middle.innermost.v) is int
++
++
++def _flatten_generic_hooks(converter: Converter, pairs) -> None:
++    """Register flattening hooks for generic classes, by field name."""
++    for cl, fieldname in pairs:
++        converter.register_structure_hook_factory(
++            lambda t, cl=cl: getattr(t, "__origin__", t) is cl,
++            lambda t, fieldname=fieldname: make_dict_structure_fn(
++                t, converter, **{fieldname: override(flatten=True)}
++            ),
++        )
++        converter.register_unstructure_hook_factory(
++            lambda t, cl=cl: getattr(t, "__origin__", t) is cl,
++            lambda t, fieldname=fieldname: make_dict_unstructure_fn(
++                t, converter, **{fieldname: override(flatten=True)}
++            ),
++        )
++
++
++def test_generic_flattening_three_levels(genconverter: Converter):
++    """Type arguments survive however deep the flattening goes."""
++
++    @define
++    class Third(Generic[T]):
++        v: T
++
++    @define
++    class Second(Generic[T]):
++        third: Third[T]
++        b: int
++
++    @define
++    class First(Generic[T]):
++        second: Second[T]
++        a: int
++
++    _flatten_generic_hooks(genconverter, ((Second, "third"), (First, "second")))
++
++    instance = First(Second(Third(9), 1), 2)
++    assert genconverter.unstructure(instance, unstructure_as=First[int]) == {
++        "v": 9,
++        "b": 1,
++        "a": 2,
++    }
++    structured = genconverter.structure({"v": "9", "b": 1, "a": 2}, First[int])
++    assert structured == instance
++    assert type(structured.second.third.v) is int
++
++
++@pytest.mark.parametrize("detailed_validation", [True, False])
++def test_generic_flattening_forbid_extra_keys(detailed_validation: bool):
++    """The keys of a generic class are known through every level of flattening."""
++
++    @define
++    class Third(Generic[T]):
++        v: T
++
++    @define
++    class Second(Generic[T]):
++        third: Third[T]
++        b: int
++
++    @define
++    class First(Generic[T]):
++        second: Second[T]
++        a: int
++
++    converter = Converter(
++        forbid_extra_keys=True, detailed_validation=detailed_validation
++    )
++    _flatten_generic_hooks(converter, ((Second, "third"), (First, "second")))
++
++    assert converter.structure({"v": 9, "b": 1, "a": 2}, First[int]) == First(
++        Second(Third(9), 1), 2
++    )
++
++    with pytest.raises((ForbiddenExtraKeysError, ClassValidationError)):
++        converter.structure({"v": 9, "b": 1, "a": 2, "zz": 3}, First[int])
++
++
++def test_renames_from_the_nested_hook(genconverter: Converter):
++    """Renames of a flattened class apply however its hook was configured."""
++
++    @define
++    class Inner:
++        a: int
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        n: int
++
++    # Configured on the generators directly rather than through `Annotated`.
++    genconverter.register_structure_hook(
++        Inner, make_dict_structure_fn(Inner, genconverter, a=override(rename="A"))
++    )
++    genconverter.register_unstructure_hook(
++        Inner, make_dict_unstructure_fn(Inner, genconverter, a=override(rename="A"))
++    )
++
++    assert genconverter.unstructure(Outer(Inner(1), 2)) == {"A": 1, "n": 2}
++    assert genconverter.structure({"A": 1, "n": 2}, Outer) == Outer(Inner(1), 2)
++
++
++def test_defaults(genconverter: Converter):
++    """A flattened field with a default is only built if one of its keys is present."""
++
++    @define
++    class Inner:
++        a: int = 1
++        b: int = 2
++
++    @define
++    class Outer:
++        # The default differs from what building `Inner` from an empty payload
++        # would produce, so the two cases are told apart.
++        inner: Annotated[Inner, override(flatten=True)] = field(
++            factory=lambda: Inner(9, 9)
++        )
++        c: int = 3
++
++    assert genconverter.structure({"c": 5}, Outer) == Outer(Inner(9, 9), 5)
++    assert genconverter.structure({}, Outer) == Outer(Inner(9, 9), 3)
++
++    # One key is enough to build the field; the rest fall back to Inner's defaults.
++    assert genconverter.structure({"a": 4}, Outer) == Outer(Inner(4, 2), 3)
++
++
++def test_omit_if_default():
++    """`omit_if_default` applies to flattened fields as a whole."""
++
++    @define
++    class Inner:
++        # No default of its own, so the field always contributes its key and the
++        # omission can only come from the flattened field being at its default.
++        a: int
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)] = field(
++            factory=lambda: Inner(7)
++        )
++        b: int = 2
++
++    converter = Converter(omit_if_default=True)
++
++    assert converter.unstructure(Outer()) == {}
++    assert converter.unstructure(Outer(Inner(5))) == {"a": 5}
++    assert converter.unstructure(Outer(b=6)) == {"b": 6}
++
++
++def test_structuring_errors(genconverter: Converter):
++    """Errors from flattened fields are reported through the containing class."""
++
++    @define
++    class Inner:
++        a: int
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        b: int
++
++    if genconverter.detailed_validation:
++        with pytest.raises(ClassValidationError) as exc_info:
++            genconverter.structure({"a": "not an int", "b": 2}, Outer)
++        assert exc_info.value.cl is Outer
++    else:
++        with pytest.raises(ValueError):
++            genconverter.structure({"a": "not an int", "b": 2}, Outer)
++
++
++@pytest.mark.parametrize("detailed_validation", [True, False])
++def test_forbid_extra_keys(detailed_validation: bool):
++    """Keys claimed through flattening are not extra keys."""
++
++    @define
++    class Innermost:
++        a: int
++
++    @define
++    class Middle:
++        innermost: Annotated[Innermost, override(flatten=True)]
++        b: int
++
++    @define
++    class Outer:
++        middle: Annotated[Middle, override(flatten=True)]
++        c: int
++
++    converter = Converter(
++        forbid_extra_keys=True, detailed_validation=detailed_validation
++    )
++
++    assert converter.structure({"a": 1, "b": 2, "c": 3}, Outer) == Outer(
++        Middle(Innermost(1), 2), 3
++    )
++
++    with pytest.raises((ForbiddenExtraKeysError, ClassValidationError)) as exc_info:
++        converter.structure({"a": 1, "b": 2, "c": 3, "d": 4}, Outer)
++
++    exc = exc_info.value
++    if isinstance(exc, ClassValidationError):
++        (exc,) = exc.exceptions
++    assert isinstance(exc, ForbiddenExtraKeysError)
++    assert exc.extra_fields == {"d"}
++
++
++def test_forbid_extra_keys_with_renames():
++    """Extra key checking uses the keys of the flattened class, not its field names."""
++
++    @define
++    class Inner:
++        a: Annotated[int, override(rename="A")]
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++
++    converter = Converter(forbid_extra_keys=True, detailed_validation=False)
++
++    assert converter.structure({"A": 1}, Outer) == Outer(Inner(1))
++
++    with pytest.raises(ForbiddenExtraKeysError):
++        converter.structure({"a": 1, "A": 1}, Outer)
++
++
++def test_rename_and_flatten_error(genconverter: Converter):
++    """Flattened fields cannot be renamed."""
++
++    @define
++    class Outer:
++        coordinates: Coordinates
++
++    with pytest.raises(ValueError):
++        make_dict_unstructure_fn(
++            Outer, genconverter, coordinates=override(flatten=True, rename="c")
++        )
++
++    with pytest.raises(ValueError):
++        make_dict_structure_fn(
++            Outer, genconverter, coordinates=override(flatten=True, rename="c")
++        )
++
++
++def test_unflattenable_type_error(genconverter: Converter):
++    """Only classes and mappings can be flattened."""
++
++    @define
++    class Outer:
++        a: Annotated[int, override(flatten=True)]
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(Outer(1))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({"a": 1}, Outer)
++
++
++def test_duplicate_key_error(genconverter: Converter):
++    """Two fields cannot claim the same key."""
++
++    @define
++    class Inner:
++        a: int
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        a: int
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(Outer(Inner(1), 2))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({"a": 1}, Outer)
++
++
++def test_self_flattening_error(genconverter: Converter):
++    """A class cannot be flattened into itself, directly or around a chain."""
++
++    @define
++    class Selfie:
++        me: "Annotated[Selfie, override(flatten=True)]"
++
++    resolve_types(Selfie, localns={"Selfie": Selfie})
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(Selfie(None))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({}, Selfie)
++
++
++def test_mutual_flattening_error(genconverter: Converter):
++    """Two classes cannot be flattened into each other."""
++
++    @define
++    class First:
++        second: "Annotated[Second, override(flatten=True)]"
++
++    @define
++    class Second:
++        first: "Annotated[First, override(flatten=True)]"
++
++    resolve_types(First, localns={"Second": Second})
++    resolve_types(Second, localns={"First": First})
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(First(None))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({}, First)
++
++
++def test_deep_chain_is_not_a_cycle(genconverter: Converter):
++    """A long chain of distinct flattened classes is fine."""
++
++    @define
++    class Third:
++        z: int
++
++    @define
++    class Second:
++        third: Annotated[Third, override(flatten=True)]
++
++    @define
++    class First:
++        second: Annotated[Second, override(flatten=True)]
++
++    assert genconverter.structure({"z": 1}, First) == First(Second(Third(1)))
++    assert genconverter.unstructure(First(Second(Third(1)))) == {"z": 1}
++
++
++def test_custom_hook_target_error(genconverter: Converter):
++    """A type with a hook of its own cannot be flattened."""
++
++    @define
++    class Inner:
++        a: int
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        n: int
++
++    genconverter.register_unstructure_hook(Inner, lambda v: {"custom": v.a})
++    genconverter.register_structure_hook(Inner, lambda v, _: Inner(v["custom"]))
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(Outer(Inner(1), 2))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({"custom": 1, "n": 2}, Outer)
++
++
++def test_catch_all(genconverter: Converter):
++    """A flattened mapping collects the keys no other field claims."""
++
++    @define
++    class Outer:
++        version: int
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    instance = Outer(1, {"a": 2, "b": 3})
++    payload = {"version": 1, "a": 2, "b": 3}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, Outer) == instance
++
++
++def test_catch_all_is_always_built(genconverter: Converter):
++    """A flattened mapping is built even when nothing is left over."""
++
++    @define
++    class Outer:
++        version: int
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    assert genconverter.structure({"version": 1}, Outer) == Outer(1, {})
++
++
++def test_catch_all_ignores_its_default(genconverter: Converter):
++    """A flattened mapping is built from the leftovers even when it has a default."""
++
++    @define
++    class Outer:
++        version: int = 1
++        extra: Annotated[dict[str, int], override(flatten=True)] = field(
++            factory=lambda: {"preset": 0}
++        )
++
++    # Nothing is left over, so the field is built empty rather than defaulted.
++    assert genconverter.structure({"version": 2}, Outer) == Outer(2, {})
++    assert genconverter.structure({"version": 2, "a": 3}, Outer) == Outer(2, {"a": 3})
++
++
++def test_catch_all_ignores_flattened_keys(genconverter: Converter):
++    """Keys claimed through flattening do not end up in the catch-all."""
++
++    @define
++    class Inner:
++        a: int
++        b: int
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    instance = Outer(Inner(1, 2), {"c": 3})
++    payload = {"a": 1, "b": 2, "c": 3}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, Outer) == instance
++
++
++def test_catch_all_values_round_trip(genconverter: Converter):
++    """The leftover keys are un/structured as the mapping demands."""
++
++    @define
++    class Outer:
++        extra: Annotated[dict[str, Coordinates], override(flatten=True)]
++
++    instance = Outer({"home": Coordinates(1.0, 2.0)})
++    payload = {"home": {"lat": 1.0, "lng": 2.0}}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, Outer) == instance
++
++
++def test_catch_all_never_overwrites(genconverter: Converter):
++    """The leftover mapping gives way to the keys the rest of the class produces."""
++
++    @define
++    class Inner:
++        b: int
++
++    @define
++    class Outer:
++        a: int
++        inner: Annotated[Inner, override(flatten=True)]
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    # 'a' comes from the plain field, 'b' from the flattened class, and only 'c'
++    # is actually contributed by the mapping.
++    instance = Outer(1, Inner(2), {"a": 99, "b": 98, "c": 3})
++
++    assert genconverter.unstructure(instance) == {"a": 1, "b": 2, "c": 3}
++
++
++def test_typeddict_catch_all_never_overwrites(genconverter: Converter):
++    """The leftover mapping of a TypedDict gives way to its other keys too."""
++
++    class TD(TypedDict):
++        a: int
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    instance: TD = {"a": 1, "extra": {"a": 99, "c": 3}}
++
++    assert genconverter.unstructure(instance, TD) == {"a": 1, "c": 3}
++
++
++def test_catch_all_excludes_claimed_keys_when_omitted():
++    """A claimed key stays out of the leftovers even when its field is omitted."""
++
++    @define
++    class Outer:
++        n: int = 5
++        rest: Annotated[dict[str, int], override(flatten=True)] = field(factory=dict)
++
++    converter = Converter(omit_if_default=True)
++
++    # 'n' equals its default so the field emits nothing, but the key is still
++    # claimed by it; the mapping must not step in and supply it.
++    assert converter.unstructure(Outer(5, {"n": 99})) == {}
++    assert converter.unstructure(Outer(1, {"n": 99})) == {"n": 1}
++
++
++@pytest.mark.parametrize("detailed_validation", [True, False])
++def test_catch_all_disables_extra_key_errors(detailed_validation: bool):
++    """Nothing is unknown when a field collects the leftover keys."""
++
++    @define
++    class Outer:
++        version: int
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    converter = Converter(
++        forbid_extra_keys=True, detailed_validation=detailed_validation
++    )
++
++    assert converter.structure({"version": 1, "a": 2}, Outer) == Outer(1, {"a": 2})
++
++
++def test_two_catch_alls_error(genconverter: Converter):
++    """Only one field can collect the leftover keys."""
++
++    @define
++    class Outer:
++        first: Annotated[dict[str, int], override(flatten=True)]
++        second: Annotated[dict[str, int], override(flatten=True)]
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(Outer({}, {}))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({}, Outer)
++
++
++def test_catch_all_in_flattened_class_error(genconverter: Converter):
++    """A flattened class cannot collect the leftover keys of its parent."""
++
++    @define
++    class Inner:
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        a: int
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(Outer(Inner({}), 1))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({"a": 1}, Outer)
++
++
++def test_catch_all_deep_in_flattened_class_error(genconverter: Converter):
++    """A class claiming the leftover keys is rejected however deep it is flattened."""
++
++    @define
++    class Innermost:
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    @define
++    class Middle:
++        innermost: Annotated[Innermost, override(flatten=True)]
++
++    @define
++    class Outer:
++        middle: Annotated[Middle, override(flatten=True)]
++        a: int
++
++    with pytest.raises(ValueError):
++        genconverter.unstructure(Outer(Middle(Innermost({})), 1))
++
++    with pytest.raises(ValueError):
++        genconverter.structure({"a": 1}, Outer)
++
++
++def test_disambiguation(genconverter: Converter):
++    """Unions are disambiguated using the keys flattened fields contribute."""
++
++    @define
++    class Inner:
++        # The key the union sees is the renamed one, not the field name.
++        a: Annotated[int, override(rename="A")]
++
++    @define
++    class WithFlattened:
++        inner: Annotated[Inner, override(flatten=True)]
++
++    @define
++    class Plain:
++        b: int
++
++    @define
++    class Other:
++        c: int
++
++    union = Union[WithFlattened, Plain, Other]
++
++    assert genconverter.structure({"A": 1}, union) == WithFlattened(Inner(1))
++    assert genconverter.structure({"b": 1}, union) == Plain(1)
++    assert genconverter.structure({"c": 1}, union) == Other(1)
++
++
++def test_typeddict_as_flatten_target(genconverter: Converter):
++    """A TypedDict contributes its declared keys, it does not collect leftovers."""
++
++    class Inner(TypedDict):
++        x: int
++        y: NotRequired[str]
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        n: int
++
++    instance = Outer({"x": 1, "y": "q"}, 2)
++    payload = {"x": 1, "y": "q", "n": 2}
++
++    assert genconverter.unstructure(instance) == payload
++    assert genconverter.structure(payload, Outer) == instance
++    # Only the declared keys are claimed, so the rest is not swept up.
++    assert genconverter.structure({"x": 1, "n": 2}, Outer) == Outer({"x": 1}, 2)
++
++
++def test_typeddict_flattened_into_typeddict(genconverter: Converter):
++    """A TypedDict can be flattened into another TypedDict."""
++
++    class Inner(TypedDict):
++        x: int
++
++    class Outer(TypedDict):
++        inner: Annotated[Inner, override(flatten=True)]
++        o: int
++
++    instance: Outer = {"inner": {"x": 1}, "o": 2}
++    payload = {"x": 1, "o": 2}
++
++    assert genconverter.unstructure(instance, Outer) == payload
++    assert genconverter.structure(payload, Outer) == instance
++
++
++def test_typeddict_target_forbid_extra_keys():
++    """A flattened TypedDict's keys are known; anything else is still unknown."""
++
++    class Inner(TypedDict):
++        x: int
++
++    @define
++    class Outer:
++        inner: Annotated[Inner, override(flatten=True)]
++        n: int
++
++    converter = Converter(forbid_extra_keys=True, detailed_validation=False)
++
++    assert converter.structure({"x": 1, "n": 2}, Outer) == Outer({"x": 1}, 2)
++
++    with pytest.raises(ForbiddenExtraKeysError):
++        converter.structure({"x": 1, "n": 2, "junk": 3}, Outer)
++
++
++@pytest.mark.parametrize("forbid_extra_keys", [True, False])
++def test_tagged_union_with_catch_all(forbid_extra_keys: bool):
++    """A union member collecting leftover keys is not handed the tag."""
++
++    @define
++    class WithRest:
++        x: int
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    @define
++    class Plain:
++        y: int
++
++    union = Union[WithRest, Plain]
++    converter = Converter(forbid_extra_keys=forbid_extra_keys)
++    configure_tagged_union(union, converter)
++
++    instance = WithRest(1, {"k": 2})
++    payload = converter.unstructure(instance, unstructure_as=union)
++
++    assert payload == {"x": 1, "k": 2, "_type": "WithRest"}
++    assert converter.structure(payload, union) == instance
++
++
++def test_tagged_union_with_catch_all_custom_tag(genconverter: Converter):
++    """The tag is kept out of the leftovers whatever it is named."""
++
++    @define
++    class WithRest:
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    @define
++    class Plain:
++        y: int
++
++    union = Union[WithRest, Plain]
++    configure_tagged_union(union, genconverter, tag_name="kind")
++
++    instance = WithRest({"k": 2})
++    payload = genconverter.unstructure(instance, unstructure_as=union)
++
++    assert payload == {"k": 2, "kind": "WithRest"}
++    assert genconverter.structure(payload, union) == instance
++
++
++def test_typeddicts(genconverter: Converter):
++    """`flatten` works when generating TypedDict hooks."""
++
++    class TD(TypedDict):
++        coordinates: Annotated[Coordinates, override(flatten=True)]
++        name: str
++
++    instance: TD = {"coordinates": Coordinates(1.0, 2.0), "name": "Zagreb"}
++    payload = {"lat": 1.0, "lng": 2.0, "name": "Zagreb"}
++
++    assert genconverter.unstructure(instance, TD) == payload
++    assert genconverter.structure(payload, TD) == instance
++
++
++def test_typeddicts_explicit_override(genconverter: Converter):
++    """`flatten` works when passed to the TypedDict generators directly."""
++
++    class TD(TypedDict):
++        coordinates: Coordinates
++        name: str
++
++    genconverter.register_unstructure_hook(
++        TD, make_td_unstructure_fn(TD, genconverter, coordinates=override(flatten=True))
++    )
++    genconverter.register_structure_hook(
++        TD, make_td_structure_fn(TD, genconverter, coordinates=override(flatten=True))
++    )
++
++    instance: TD = {"coordinates": Coordinates(1.0, 2.0), "name": "Zagreb"}
++    payload = {"lat": 1.0, "lng": 2.0, "name": "Zagreb"}
++
++    assert genconverter.unstructure(instance, TD) == payload
++    assert genconverter.structure(payload, TD) == instance
++
++
++def test_typeddict_catch_all(genconverter: Converter):
++    """A flattened mapping collects the leftover keys of a TypedDict too."""
++
++    class TD(TypedDict):
++        version: int
++        extra: Annotated[dict[str, int], override(flatten=True)]
++
++    instance: TD = {"version": 1, "extra": {"a": 2}}
++    payload = {"version": 1, "a": 2}
++
++    assert genconverter.unstructure(instance, TD) == payload
++    assert genconverter.structure(payload, TD) == instance
++
++
++def test_typeddict_forbid_extra_keys():
++    """Keys claimed through flattening are not extra keys for TypedDicts."""
++
++    class TD(TypedDict):
++        coordinates: Annotated[Coordinates, override(flatten=True)]
++        name: str
++
++    converter = Converter(forbid_extra_keys=True, detailed_validation=False)
++
++    assert converter.structure({"lat": 1.0, "lng": 2.0, "name": "Zagreb"}, TD) == {
++        "coordinates": Coordinates(1.0, 2.0),
++        "name": "Zagreb",
++    }
++
++    with pytest.raises(ForbiddenExtraKeysError):
++        converter.structure({"lat": 1.0, "lng": 2.0, "name": "Zagreb", "z": 1}, TD)
++
++
++@define
++class UnionA:
++    ua: int
++    shared: int = 0
++
++
++@define
++class UnionB:
++    ub: str
++    shared: int = 0
++
++
++@define
++class DeepPart:
++    deep: int
++
++
++def test_flattened_union_picks_the_member_carried(genconverter: Converter):
++    """A flattened union builds the one member the payload carries."""
++
++    @define
++    class Outer:
++        which: Annotated[Union[UnionA, UnionB], override(flatten=True)]
++        c: int
++
++    a = Outer(UnionA(1, 5), 2)
++    b = Outer(UnionB("x"), 2)
++
++    assert genconverter.unstructure(a) == {"ua": 1, "shared": 5, "c": 2}
++    assert genconverter.unstructure(b) == {"ub": "x", "shared": 0, "c": 2}
++    assert genconverter.structure({"ua": 1, "shared": 5, "c": 2}, Outer) == a
++    assert genconverter.structure({"ub": "x", "shared": 0, "c": 2}, Outer) == b
++
++
++def test_flattened_union_reads_only_its_members_keys(genconverter: Converter):
++    """A member is given only the keys it contributes itself."""
++
++    @define
++    class Outer:
++        which: Annotated[Union[UnionA, UnionB], override(flatten=True)]
++        rest: Annotated[dict[str, int], override(flatten=True)]
++
++    # 'ub' belongs to the other member, so it is left over rather than read.
++    structured = genconverter.structure({"ua": 1, "leftover": 9}, Outer)
++    assert structured == Outer(UnionA(1), {"leftover": 9})
++
++
++@pytest.mark.parametrize("payload", [{"c": 2}, {"ua": 1, "c": 2}])
++def test_flattened_optional_union(genconverter: Converter, payload: dict):
++    """With `None` among the members, no keys present leaves the field empty."""
++
++    @define
++    class Outer:
++        which: Annotated[Union[UnionA, None], override(flatten=True)]
++        c: int
++
++    expected = Outer(None, 2) if payload == {"c": 2} else Outer(UnionA(1), 2)
++    assert genconverter.structure(payload, Outer) == expected
++    # A field left empty contributes no keys of its own.
++    assert genconverter.unstructure(Outer(None, 2)) == {"c": 2}
++    assert genconverter.unstructure(Outer(UnionA(1), 2)) == {
++        "ua": 1,
++        "shared": 0,
++        "c": 2,
++    }
++
++
++def test_flattened_union_generic_members(genconverter: Converter):
++    """Type arguments reach the members of a flattened union."""
++
++    @define
++    class GenMember(Generic[T]):
++        gm: T
++
++    @define
++    class Outer(Generic[T]):
++        which: Annotated[Union[GenMember[T], UnionB], override(flatten=True)]
++
++    genconverter.register_structure_hook_factory(
++        lambda t: getattr(t, "__origin__", t) is Outer,
++        lambda t: make_dict_structure_fn(t, genconverter, which=override(flatten=True)),
++    )
++
++    structured = genconverter.structure({"gm": "5"}, Outer[int])
++    assert structured == Outer(GenMember(5))
++    assert type(structured.which.gm) is int
++
++
++def test_flattened_union_recursive_member(genconverter: Converter):
++    """A member of a flattened union may flatten fields of its own."""
++
++    @define
++    class HasDeep:
++        part: Annotated[DeepPart, override(flatten=True)]
++        h: int
++
++    @define
++    class Outer:
++        which: Annotated[Union[HasDeep, UnionB], override(flatten=True)]
++
++    instance = Outer(HasDeep(DeepPart(1), 2))
++    assert genconverter.unstructure(instance) == {"deep": 1, "h": 2}
++    assert genconverter.structure({"deep": 1, "h": 2}, Outer) == instance
++
++
++def test_flattened_union_typeddict_members(genconverter: Converter):
++    """TypedDicts can be the members of a flattened union."""
++
++    class TDOne(TypedDict):
++        t1: int
++
++    class TDTwo(TypedDict):
++        t2: int
++
++    @define
++    class Outer:
++        which: Annotated[Union[TDOne, TDTwo], override(flatten=True)]
++
++    assert genconverter.structure({"t1": 4}, Outer) == Outer({"t1": 4})
++    assert genconverter.structure({"t2": 5}, Outer) == Outer({"t2": 5})
++    assert genconverter.unstructure(Outer({"t2": 5})) == {"t2": 5}
++
++
++@pytest.mark.parametrize("detailed_validation", [True, False])
++def test_flattened_union_forbid_extra_keys(detailed_validation: bool):
++    """Every member's keys are known to extra-key checking."""
++
++    @define
++    class Outer:
++        which: Annotated[Union[UnionA, UnionB], override(flatten=True)]
++
++    converter = Converter(
++        forbid_extra_keys=True, detailed_validation=detailed_validation
++    )
++
++    assert converter.structure({"ua": 1}, Outer) == Outer(UnionA(1))
++    # A key of the member that wasn't chosen is still a known key.
++    assert converter.structure({"ub": "x"}, Outer) == Outer(UnionB("x"))
++
++    with pytest.raises((ForbiddenExtraKeysError, ClassValidationError)):
++        converter.structure({"ua": 1, "zz": 2}, Outer)
++
++
++class TestFlattenedUnionErrors:
++    """A union that cannot be told apart by a key is refused."""
++
++    def test_member_without_a_guaranteed_key(self, genconverter: Converter):
++        @define
++        class AllOptional:
++            q: int = 0
++
++        @define
++        class Outer:
++            which: Annotated[Union[UnionA, AllOptional], override(flatten=True)]
++
++        with pytest.raises(ValueError):
++            genconverter.get_structure_hook(Outer)
++
++        with pytest.raises(ValueError):
++            genconverter.get_unstructure_hook(Outer)
++
++    def test_members_sharing_their_only_key(self, genconverter: Converter):
++        @define
++        class SameKey:
++            ua: str
++
++        @define
++        class Outer:
++            which: Annotated[Union[UnionA, SameKey], override(flatten=True)]
++
++        with pytest.raises(ValueError):
++            genconverter.get_structure_hook(Outer)
++
++    def test_key_behind_a_defaulted_flatten(self, genconverter: Converter):
++        """A key reached through a flattened field with a default is not guaranteed."""
++
++        @define
++        class ViaDefault:
++            part: Annotated[DeepPart, override(flatten=True)] = field(
++                factory=lambda: DeepPart(0)
++            )
++
++        @define
++        class Outer:
++            which: Annotated[Union[ViaDefault, UnionB], override(flatten=True)]
++
++        with pytest.raises(ValueError):
++            genconverter.get_structure_hook(Outer)
++
++    def test_key_behind_a_required_flatten_is_usable(self, genconverter: Converter):
++        """A key reached through a flattened field with no default is guaranteed."""
++
++        @define
++        class ViaRequired:
++            part: Annotated[DeepPart, override(flatten=True)]
++
++        @define
++        class Outer:
++            which: Annotated[Union[ViaRequired, UnionB], override(flatten=True)]
++
++        assert genconverter.structure({"deep": 1}, Outer) == Outer(
++            ViaRequired(DeepPart(1))
++        )
++
++    def test_sibling_field_claiming_a_members_key(self, genconverter: Converter):
++        @define
++        class Outer:
++            which: Annotated[Union[UnionA, UnionB], override(flatten=True)]
++            ua: int
++
++        with pytest.raises(ValueError):
++            genconverter.get_structure_hook(Outer)
++
++    def test_unsupported_member(self, genconverter: Converter):
++        @define
++        class Outer:
++            which: Annotated[Union[UnionA, int], override(flatten=True)]
++
++        with pytest.raises(ValueError):
++            genconverter.get_structure_hook(Outer)
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..aa03e6f
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,103 @@
++#!/usr/bin/env bash
++set -u
++set -o pipefail
++
++MODE=""
++OUTPUT_PATH=""
++
++set_mode() {
++  if [[ $# -ne 1 ]]; then
++    echo "Mode must be exactly one of: base, new" >&2
++    exit 2
++  fi
++
++  case "$1" in
++    base|new)
++      ;;
++    *)
++      echo "Mode must be exactly one of: base, new" >&2
++      exit 2
++      ;;
++  esac
++
++  if [[ -n "$MODE" ]]; then
++    echo "Mode was provided more than once" >&2
++    exit 2
++  fi
++
++  MODE="$1"
++}
++
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --mode)
++      if [[ $# -lt 2 ]]; then
++        echo "--mode requires an argument" >&2
++        exit 2
++      fi
++      set_mode "$2"
++      shift 2
++      ;;
++    --output_path)
++      if [[ $# -lt 2 ]]; then
++        echo "--output_path requires an argument" >&2
++        exit 2
++      fi
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    base|new)
++      set_mode "$1"
++      shift
++      ;;
++    *)
++      echo "Unknown argument: $1" >&2
++      exit 2
++      ;;
++  esac
++done
++
++if [[ -z "$MODE" ]]; then
++  echo "Mode is required: base or new" >&2
++  exit 2
++fi
++
++if [[ -z "$OUTPUT_PATH" ]]; then
++  echo "--output_path is required" >&2
++  exit 2
++fi
++
++export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}src"
++
++status=0
++
++case "$MODE" in
++  base)
++    python -m pytest \
++      tests/test_gen_dict.py \
++      tests/test_gen_dict_563.py \
++      tests/test_gen_collections.py \
++      tests/test_typeddicts.py \
++      tests/test_annotated_overrides.py \
++      tests/test_disambiguators.py \
++      tests/strategies/test_tagged_unions.py \
++      tests/test_unions.py \
++      tests/test_dataclasses.py \
++      tests/test_generics.py \
++      tests/test_generics_nested.py \
++      tests/test_recursive.py \
++      tests/test_copy.py \
++      --junitxml="$OUTPUT_PATH" || status=$?
++    ;;
++  new)
++    python -m pytest \
++      tests/test_flatten_8cc26d.py \
++      --junitxml="$OUTPUT_PATH" || status=$?
++    ;;
++  *)
++    echo "Unknown mode: $MODE" >&2
++    exit 2
++    ;;
++esac
++
++exit "$status"

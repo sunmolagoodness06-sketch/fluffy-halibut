@@ -1,0 +1,1464 @@
+diff --git a/HISTORY.md b/HISTORY.md
+index e7b91f7..db5fa3d 100644
+--- a/HISTORY.md
++++ b/HISTORY.md
+@@ -13,6 +13,10 @@ Our backwards-compatibility policy can be found [here](https://github.com/python
+ 
+ ## NEXT (UNRELEASED)
+ 
++- Add the `flatten` [attribute override](https://catt.rs/en/latest/customizing.html#flatten), which merges the keys of a field into the dictionary of the class containing it. Mapping fields collect the keys no other field claims.
++  A flattened field may be a union, in which case it contributes the keys of every member and is structured into the one the payload carries.
++  ([#352](https://github.com/python-attrs/cattrs/issues/352) [#580](https://github.com/python-attrs/cattrs/issues/580))
++- `configure_tagged_union <cattrs.strategies.configure_tagged_union>` now removes the tag from the payload when a union member collects the keys no other field claims, so such members round-trip correctly.
+ - Fix `Counter` keys not being unstructured with the key type's own hook; the single-type-arg branch passed the whole type-args tuple to the key hook lookup instead of the key type.
+   ([#768](https://github.com/python-attrs/cattrs/pull/768))
+ - Fix `create_default_dis_func <cattrs.disambiguators.create_default_dis_func>` (aka `create_uniq_field_dis_func`) failing to disambiguate valid unions depending on the order of the member classes; unique fields are now resolved iteratively to a fixpoint.
+diff --git a/docs/customizing.md b/docs/customizing.md
+index bc09979..0ceb013 100644
+--- a/docs/customizing.md
++++ b/docs/customizing.md
+
+@@ -326,6 +326,79 @@ Using the `omit` override will simply skip the attribute completely when generat
+ {}
+ ```
+ 
++### `flatten`
++
++This override can only be applied to individual attributes.
++Using the `flatten` override will merge the keys of the attribute into the keys of the class containing it, instead of nesting them under a key of their own.
++The attribute needs to be an _attrs_ class or a dataclass.
++
++```{doctest}
++
++>>> from cattrs.gen import make_dict_structure_fn, make_dict_unstructure_fn, override
++
++>>> @define
++... class Coordinates:
++...     lat: float
++...     lng: float
++
++>>> @define
++... class City:
++...     coordinates: Coordinates
++...     name: str
++
++>>> c = cattrs.Converter()
++>>> c.register_unstructure_hook(
++...     City, make_dict_unstructure_fn(City, c, coordinates=override(flatten=True))
++... )
++>>> c.register_structure_hook(
++...     City, make_dict_structure_fn(City, c, coordinates=override(flatten=True))
++... )
++>>> c.unstructure(City(Coordinates(1.0, 2.0), "Zagreb")) == {
++...     "name": "Zagreb", "lat": 1.0, "lng": 2.0
++... }
++True
++>>> c.structure({"name": "Zagreb", "lat": 1.0, "lng": 2.0}, City)
++City(coordinates=Coordinates(lat=1.0, lng=2.0), name='Zagreb')
++```
++
++Flattening applies recursively, so a flattened class may flatten fields of its own.
++An _attrs_ class, a dataclass or a TypedDict can be flattened, each contributing the keys it declares;
++a mapping is the only kind of attribute that collects the leftover keys.
++Renaming a flattened attribute makes no sense, and neither does flattening two attributes using the same key, flattening a class into itself, or flattening a type that has an un/structuring hook of its own instead of one generated from its fields; all of these raise a `ValueError` when the hook is generated.
++
++A flattened attribute may also be a union of these types, optionally including `None`.
++Such an attribute contributes the keys of every member, and structuring builds the single member the payload carries, reading for it only the keys that member contributes itself;
++with `None` among the members, a payload carrying none of the union's keys leaves the attribute empty.
++Each member has to be recognizable from a single key, so a `ValueError` is raised unless every member contributes a key that the payload always carries for it and that no other member contributes at all.
++A key an attribute reaches through a flattened field with a default is not one the payload always carries, and so cannot identify its member.
++
++When the attribute is a mapping instead, it collects every key of the payload that no other attribute claims.
++Since nothing can be left over, [`forbid_extra_keys`](#forbid_extra_keys) has no effect on such a class.
++
++```{doctest}
++
++>>> @define
++... class Config:
++...     version: int
++...     extra: dict[str, int]
++
++>>> c = cattrs.Converter()
++>>> c.register_structure_hook(
++...     Config, make_dict_structure_fn(Config, c, extra=override(flatten=True))
++... )
++>>> c.structure({"version": 1, "a": 2, "b": 3}, Config)
++Config(version=1, extra={'a': 2, 'b': 3})
++```
++
++The [tagged union strategy](strategies.md#tagged-unions) keeps working with such classes: the tag is taken out of the payload before the member is structured, so it never lands among the leftover keys.
++
++Since the contents of the mapping are only known at runtime, it may happen to carry a key another attribute owns.
++Only the keys no attribute of the class claims are emitted from it, whether or not those attributes were themselves emitted, so ownership of a key never depends on the values involved.
++
++```{versionadded} NEXT
++
++```
++
+ ### `struct_hook` and `unstruct_hook`
+ 
+ By default, the generators will determine the right un/structure hook for each attribute of a class at time of generation according to the type of each individual attribute.
+diff --git a/src/cattrs/disambiguators.py b/src/cattrs/disambiguators.py
+index f020c84..23e4465 100644
+--- a/src/cattrs/disambiguators.py
++++ b/src/cattrs/disambiguators.py
+@@ -9,7 +9,7 @@ from functools import reduce
+ from operator import or_
+ from typing import TYPE_CHECKING, Any, Callable, Literal, Union, get_origin
+ 
+-from attrs import NOTHING, Attribute, AttrsInstance
++from attrs import NOTHING, AttrsInstance
+ 
+ from ._compat import (
+     NoneType,
+@@ -21,6 +21,7 @@ from ._compat import (
+     is_union_type,
+ )
+ from .gen import AttributeOverride
++from .gen._shared import field_key_names
+ 
+ if TYPE_CHECKING:
+     from .converters import BaseConverter
+@@ -123,7 +124,7 @@ def create_default_dis_func(
+     # NOTE: This could just as well work with just field availability and not
+     #  uniqueness, returning Unions ... it doesn't do that right now.
+     cls_and_attrs = [
+-        (cl, *_usable_attribute_names(cl, override))
++        (cl, *_usable_attribute_names(cl, converter, override))
+         for cl, override in zip(classes, overrides)
+     ]
+     # For each class, attempt to generate a single unique required field.
+@@ -199,21 +200,18 @@ def create_default_dis_func(
+ create_uniq_field_dis_func = create_default_dis_func
+ 
+ 
+-def _overriden_name(at: Attribute, override: AttributeOverride | None) -> str:
+-    if override is None or override.rename is None:
+-        return at.name
+-    return override.rename
+-
+-
+ def _usable_attribute_names(
+-    cl: type[Any], overrides: dict[str, AttributeOverride]
++    cl: type[Any], converter: BaseConverter, overrides: dict[str, AttributeOverride]
+ ) -> tuple[set[str], dict[str, str]]:
+-    """Return renamed fields and a mapping to original field names."""
++    """Return the keys the class structures from, and a mapping to field names."""
+     res = set()
+     mapping = {}
+ 
+-    for at in adapted_fields(get_origin(cl) or cl):
+-        res.add(n := _overriden_name(at, overrides.get(at.name)))
+-        mapping[n] = at.name
++    base = get_origin(cl) or cl
++    key_names, _, _, _ = field_key_names(adapted_fields(base), base, converter, overrides)
++    for name, keys in key_names.items():
++        res |= keys
++        for key in keys:
++            mapping[key] = name
+ 
+     return res, mapping
+diff --git a/src/cattrs/gen/__init__.py b/src/cattrs/gen/__init__.py
+index f558b1f..13b6184 100644
+--- a/src/cattrs/gen/__init__.py
++++ b/src/cattrs/gen/__init__.py
+@@ -33,7 +33,15 @@ from ..types import SimpleStructureHook
+ from ._consts import AttributeOverride, already_generating, neutral
+ from ._generics import generate_mapping
+ from ._lc import generate_unique_filename
+-from ._shared import _annotated_override_or_default, find_structure_handler
++from ._shared import (
++    _annotated_override_or_default,
++    field_key_names,
++    field_source,
++    union_writer,
++    find_structure_handler,
++    flattened_target,
++    known_keys_arg,
++)
+ 
+ if TYPE_CHECKING:
+     from ..converters import BaseConverter
+@@ -57,17 +65,36 @@ def override(
+     omit: bool | None = None,
+     struct_hook: Callable[[Any, Any], Any] | None = None,
+     unstruct_hook: Callable[[Any], Any] | None = None,
++    flatten: bool | None = None,
+ ) -> AttributeOverride:
+     """Override how a particular field is handled.
+ 
+     :param omit: Whether to skip the field or not. `None` means apply default handling.
++    :param flatten: Whether to merge the keys of the field into the keys of the
++        class containing it, instead of nesting them under a key of their own.
++
++    ..  versionadded:: NEXT *flatten*
+     """
+-    return AttributeOverride(omit_if_default, rename, omit, struct_hook, unstruct_hook)
++    return AttributeOverride(
++        omit_if_default, rename, omit, struct_hook, unstruct_hook, flatten
++    )
+ 
+ 
+ T = TypeVar("T")
+ 
+ 
++def _merge_leftovers(invoke: str, known: str) -> str:
++    """Merge a leftover mapping, skipping every key the class claims.
++
++    The set of claimed keys is static, so the result does not depend on which
++    fields happened to be emitted; a key a field owns never arrives here.
++    """
++    return (
++        f"res.update({{__c_k: __c_v for __c_k, __c_v in {invoke}.items() "
++        f"if __c_k not in {known}}})"
++    )
++
++
+ def make_dict_unstructure_fn_from_attrs(
+     attrs: list[Attribute],
+     cl: type[T],
+@@ -107,6 +134,8 @@ def make_dict_unstructure_fn_from_attrs(
+         When `_cattrs_omit_if_default` is true and the attribute has an attrs converter
+         specified, the converter is applied to the default value before checking if it
+         is equal to the attribute's value.
++    .. versionchanged:: NEXT
++        Fields overridden with `flatten` have their keys merged into the result.
+     """
+ 
+     fn_name = "unstructure_" + cl.__name__
+@@ -119,6 +148,20 @@ def make_dict_unstructure_fn_from_attrs(
+         # BaseConverter doesn't have it so we're careful.
+         _cattrs_use_alias = getattr(converter, "use_alias", False)
+ 
++    flat_keys, catch_all, _, flat_unions = field_key_names(
++        attrs,
++        cl,
++        converter,
++        kwargs,
++        typevar_map,
++        _cattrs_use_alias,
++        _cattrs_include_init_false,
++        unstructuring=True,
++    )
++    catch_all_lines = []
++    if catch_all is not None:
++        known_name = known_keys_arg(flat_keys, internal_arg_parts)
++
+     for a in attrs:
+         attr_name = a.name
+         if attr_name in kwargs:
+@@ -133,7 +176,7 @@ def make_dict_unstructure_fn_from_attrs(
+         if override.omit is None and not a.init and not _cattrs_include_init_false:
+             continue
+         if override.rename is None:
+-            kn = attr_name if not _cattrs_use_alias else a.alias
++            kn = attr_name if not _cattrs_use_alias or override.flatten else a.alias
+             if kn != attr_name:
+                 kwargs[attr_name] = evolve(override, rename=kn)
+         else:
+@@ -146,6 +189,9 @@ def make_dict_unstructure_fn_from_attrs(
+         handler = None
+         if override.unstruct_hook is not None:
+             handler = override.unstruct_hook
++        elif attr_name in flat_unions:
++            # Which member the value is, is only known at runtime.
++            handler = union_writer(converter)
+         else:
+             if a.type is not None:
+                 t = a.type
+@@ -157,6 +203,9 @@ def make_dict_unstructure_fn_from_attrs(
+                 elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                     t = deep_copy_with(t, typevar_map, cl)
+ 
++                if override.flatten:
++                    t = flattened_target(t)
++
+                 if handler is None:
+                     if (
+                         is_bare_final(t)
+@@ -217,9 +266,20 @@ def make_dict_unstructure_fn_from_attrs(
+                     globs[def_name] = c(d)
+                     internal_arg_parts[def_name] = c(d)
+ 
+-            lines.append(f"  if instance.{attr_name} != {def_str}:")
+-            lines.append(f"    res['{kn}'] = {invoke}")
++            if attr_name == catch_all:
++                catch_all_lines.append(f"  if instance.{attr_name} != {def_str}:")
++                catch_all_lines.append(f"    {_merge_leftovers(invoke, known_name)}")
++            else:
++                lines.append(f"  if instance.{attr_name} != {def_str}:")
++                if override.flatten:
++                    lines.append(f"    res.update({invoke})")
++                else:
++                    lines.append(f"    res['{kn}'] = {invoke}")
+ 
++        elif attr_name == catch_all:
++            catch_all_lines.append(f"  {_merge_leftovers(invoke, known_name)}")
++        elif override.flatten:
++            lines.append(f"  res.update({invoke})")
+         else:
+             # No default or no override.
+             invocation_lines.append(f"'{kn}': {invoke},")
+@@ -236,6 +296,7 @@ def make_dict_unstructure_fn_from_attrs(
+         + [f"    {line}" for line in invocation_lines]
+         + ["  }"]
+         + lines
++        + catch_all_lines
+         + ["  return res"]
+     )
+     script = "\n".join(total_lines)
+@@ -282,6 +343,8 @@ def make_dict_unstructure_fn(
+     .. versionchanged:: 26.1.0
+         `typing.Annotated[T, override()]` is now recognized and can be used to customize
+         unstructuring.
++    .. versionchanged:: NEXT
++        Fields overridden with `flatten` have their keys merged into the result.
+     """
+     origin = get_origin(cl)
+     attrs = adapted_fields(origin or cl)  # type: ignore
+@@ -369,6 +432,9 @@ def make_dict_structure_fn_from_attrs(
+     .. versionchanged:: 26.1.0
+         `typing.Annotated[T, override()]` is now recognized and can be used to customize
+         unstructuring.
++    .. versionchanged:: NEXT
++        Fields overridden with `flatten` are structured from the keys of the payload
++        itself.
+     """
+ 
+     cl_name = cl.__name__
+@@ -412,6 +478,20 @@ def make_dict_structure_fn_from_attrs(
+     if _cattrs_prefer_attrib_converters == "from_converter":
+         _cattrs_prefer_attrib_converters = converter._prefer_attrib_converters
+ 
++    flat_keys, catch_all, _, flat_unions = field_key_names(
++        attrs,
++        cl,
++        converter,
++        kwargs,
++        typevar_map,
++        _cattrs_use_alias,
++        _cattrs_include_init_false,
++        unstructuring=False,
++    )
++    if catch_all is not None:
++        # No key can be unknown when a field collects the remaining ones.
++        _cattrs_forbid_extra_keys = False
++
+     if _cattrs_forbid_extra_keys:
+         globs["__c_a"] = allowed_fields
+         globs["__c_feke"] = ForbiddenExtraKeysError
+@@ -440,6 +520,8 @@ def make_dict_structure_fn_from_attrs(
+                 t = typevar_map.get(t.__name__, t)
+             elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                 t = deep_copy_with(t, typevar_map, cl)
++            if override.flatten:
++                t = flattened_target(t)
+ 
+             # For each attribute, we try resolving the type here and now.
+             # If a type is manually overwritten, this function should be
+@@ -447,6 +529,9 @@ def make_dict_structure_fn_from_attrs(
+             if override.struct_hook is not None:
+                 # If the user has requested an override, just use that.
+                 handler = override.struct_hook
++            elif an in flat_unions:
++                # The reader for a union already produces the finished member.
++                handler = None
+             else:
+                 handler = find_structure_handler(
+                     a, t, converter, _cattrs_prefer_attrib_converters
+@@ -458,18 +543,28 @@ def make_dict_structure_fn_from_attrs(
+ 
+             ian = a.alias
+             if override.rename is None:
+-                kn = an if not _cattrs_use_alias else a.alias
++                kn = an if not _cattrs_use_alias or override.flatten else a.alias
+                 if kn != an:
+                     kwargs[an] = evolve(override, rename=kn)
+             else:
+                 kn = override.rename
+ 
+-            allowed_fields.add(kn)
++            src, present = field_source(
++                an,
++                kn,
++                override,
++                flat_keys,
++                catch_all,
++                allowed_fields,
++                internal_arg_parts,
++                flat_unions,
++                converter,
++            )
+             i = "  "
+ 
+             if not a.init:
+-                if a.default is not NOTHING:
+-                    pi_lines.append(f"{i}if '{kn}' in o:")
++                if a.default is not NOTHING and present is not None:
++                    pi_lines.append(f"{i}if {present}:")
+                     i = f"{i}  "
+                 pi_lines.append(f"{i}try:")
+                 i = f"{i}  "
+@@ -479,16 +574,16 @@ def make_dict_structure_fn_from_attrs(
+                     if handler == converter._structure_call:
+                         internal_arg_parts[struct_handler_name] = t
+                         pi_lines.append(
+-                            f"{i}instance.{an} = {struct_handler_name}(o['{kn}'])"
++                            f"{i}instance.{an} = {struct_handler_name}({src})"
+                         )
+                     else:
+                         tn = f"__c_type_{an}"
+                         internal_arg_parts[tn] = t
+                         pi_lines.append(
+-                            f"{i}instance.{an} = {struct_handler_name}(o['{kn}'], {tn})"
++                            f"{i}instance.{an} = {struct_handler_name}({src}, {tn})"
+                         )
+                 else:
+-                    pi_lines.append(f"{i}instance.{an} = o['{kn}']")
++                    pi_lines.append(f"{i}instance.{an} = {src}")
+                 i = i[:-2]
+                 pi_lines.append(f"{i}except Exception as e:")
+                 i = f"{i}  "
+@@ -498,8 +593,8 @@ def make_dict_structure_fn_from_attrs(
+                 pi_lines.append(f"{i}errors.append(e)")
+ 
+             else:
+-                if a.default is not NOTHING:
+-                    lines.append(f"{i}if '{kn}' in o:")
++                if a.default is not NOTHING and present is not None:
++                    lines.append(f"{i}if {present}:")
+                     i = f"{i}  "
+                 lines.append(f"{i}try:")
+                 i = f"{i}  "
+@@ -508,15 +603,13 @@ def make_dict_structure_fn_from_attrs(
+                 if handler:
+                     if handler == converter._structure_call:
+                         internal_arg_parts[struct_handler_name] = t
+-                        lines.append(
+-                            f"{i}res['{ian}'] = {struct_handler_name}(o['{kn}'])"
+-                        )
++                        lines.append(f"{i}res['{ian}'] = {struct_handler_name}({src})")
+                     else:
+                         lines.append(
+-                            f"{i}res['{ian}'] = {struct_handler_name}(o['{kn}'], {type_name})"
++                            f"{i}res['{ian}'] = {struct_handler_name}({src}, {type_name})"
+                         )
+                 else:
+-                    lines.append(f"{i}res['{ian}'] = o['{kn}']")
++                    lines.append(f"{i}res['{ian}'] = {src}")
+                 i = i[:-2]
+                 lines.append(f"{i}except Exception as e:")
+                 i = f"{i}  "
+@@ -584,6 +677,8 @@ def make_dict_structure_fn_from_attrs(
+                 t = typevar_map.get(t.__name__, t)
+             elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                 t = deep_copy_with(t, typevar_map, cl)
++            if override.flatten:
++                t = flattened_target(t)
+ 
+             # For each attribute, we try resolving the type here and now.
+             # If a type is manually overwritten, this function should be
+@@ -591,18 +686,31 @@ def make_dict_structure_fn_from_attrs(
+             if override.struct_hook is not None:
+                 # If the user has requested an override, just use that.
+                 handler = override.struct_hook
++            elif an in flat_unions:
++                # The reader for a union already produces the finished member.
++                handler = None
+             else:
+                 handler = find_structure_handler(
+                     a, t, converter, _cattrs_prefer_attrib_converters
+                 )
+ 
+             if override.rename is None:
+-                kn = an if not _cattrs_use_alias else a.alias
++                kn = an if not _cattrs_use_alias or override.flatten else a.alias
+                 if kn != an:
+                     kwargs[an] = evolve(override, rename=kn)
+             else:
+                 kn = override.rename
+-            allowed_fields.add(kn)
++            src, _ = field_source(
++                an,
++                kn,
++                override,
++                flat_keys,
++                catch_all,
++                allowed_fields,
++                internal_arg_parts,
++                flat_unions,
++                converter,
++            )
+ 
+             if not a.init:
+                 if handler is not None:
+@@ -610,15 +718,15 @@ def make_dict_structure_fn_from_attrs(
+                     internal_arg_parts[struct_handler_name] = handler
+                     if handler == converter._structure_call:
+                         internal_arg_parts[struct_handler_name] = t
+-                        pi_line = f"  instance.{an} = {struct_handler_name}(o['{kn}'])"
++                        pi_line = f"  instance.{an} = {struct_handler_name}({src})"
+                     else:
+                         tn = f"__c_type_{an}"
+                         internal_arg_parts[tn] = t
+                         pi_line = (
+-                            f"  instance.{an} = {struct_handler_name}(o['{kn}'], {tn})"
++                            f"  instance.{an} = {struct_handler_name}({src}, {tn})"
+                         )
+                 else:
+-                    pi_line = f"  instance.{an} = o['{kn}']"
++                    pi_line = f"  instance.{an} = {src}"
+ 
+                 pi_lines.append(pi_line)
+             else:
+@@ -627,13 +735,13 @@ def make_dict_structure_fn_from_attrs(
+                     internal_arg_parts[struct_handler_name] = handler
+                     if handler == converter._structure_call:
+                         internal_arg_parts[struct_handler_name] = t
+-                        invocation_line = f"{struct_handler_name}(o['{kn}']),"
++                        invocation_line = f"{struct_handler_name}({src}),"
+                     else:
+                         tn = f"__c_type_{an}"
+                         internal_arg_parts[tn] = t
+-                        invocation_line = f"{struct_handler_name}(o['{kn}'], {tn}),"
++                        invocation_line = f"{struct_handler_name}({src}, {tn}),"
+                 else:
+-                    invocation_line = f"o['{kn}'],"
++                    invocation_line = f"{src},"
+ 
+                 if a.kw_only:
+                     invocation_line = f"{a.alias}={invocation_line}"
+@@ -652,6 +760,8 @@ def make_dict_structure_fn_from_attrs(
+                     t = typevar_map.get(t.__name__, t)
+                 elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                     t = deep_copy_with(t, typevar_map, cl)
++                if override.flatten:
++                    t = flattened_target(t)
+ 
+                 # For each attribute, we try resolving the type here and now.
+                 # If a type is manually overwritten, this function should be
+@@ -659,6 +769,9 @@ def make_dict_structure_fn_from_attrs(
+                 if override.struct_hook is not None:
+                     # If the user has requested an override, just use that.
+                     handler = override.struct_hook
++                elif an in flat_unions:
++                    # The reader for a union already produces the finished member.
++                    handler = None
+                 else:
+                     handler = find_structure_handler(
+                         a, t, converter, _cattrs_prefer_attrib_converters
+@@ -668,44 +781,38 @@ def make_dict_structure_fn_from_attrs(
+                 internal_arg_parts[struct_handler_name] = handler
+ 
+                 if override.rename is None:
+-                    kn = an if not _cattrs_use_alias else a.alias
++                    kn = an if not _cattrs_use_alias or override.flatten else a.alias
+                     if kn != an:
+                         kwargs[an] = evolve(override, rename=kn)
+                 else:
+                     kn = override.rename
+-                allowed_fields.add(kn)
+-                if not a.init:
+-                    pi_lines.append(f"  if '{kn}' in o:")
+-                    if handler:
+-                        if handler == converter._structure_call:
+-                            internal_arg_parts[struct_handler_name] = t
+-                            pi_lines.append(
+-                                f"    instance.{an} = {struct_handler_name}(o['{kn}'])"
+-                            )
+-                        else:
+-                            tn = f"__c_type_{an}"
+-                            internal_arg_parts[tn] = t
+-                            pi_lines.append(
+-                                f"    instance.{an} = {struct_handler_name}(o['{kn}'], {tn})"
+-                            )
++                src, present = field_source(
++                    an,
++                    kn,
++                    override,
++                    flat_keys,
++                    catch_all,
++                    allowed_fields,
++                    internal_arg_parts,
++                    flat_unions,
++                    converter,
++                )
++                i = "  "
++                target = pi_lines if not a.init else post_lines
++                if present is not None:
++                    target.append(f"{i}if {present}:")
++                    i = f"{i}  "
++                lhs = f"instance.{an}" if not a.init else f"res['{a.alias}']"
++                if handler:
++                    if handler == converter._structure_call:
++                        internal_arg_parts[struct_handler_name] = t
++                        target.append(f"{i}{lhs} = {struct_handler_name}({src})")
+                     else:
+-                        pi_lines.append(f"    instance.{an} = o['{kn}']")
++                        tn = f"__c_type_{an}"
++                        internal_arg_parts[tn] = t
++                        target.append(f"{i}{lhs} = {struct_handler_name}({src}, {tn})")
+                 else:
+-                    post_lines.append(f"  if '{kn}' in o:")
+-                    if handler:
+-                        if handler == converter._structure_call:
+-                            internal_arg_parts[struct_handler_name] = t
+-                            post_lines.append(
+-                                f"    res['{a.alias}'] = {struct_handler_name}(o['{kn}'])"
+-                            )
+-                        else:
+-                            tn = f"__c_type_{an}"
+-                            internal_arg_parts[tn] = t
+-                            post_lines.append(
+-                                f"    res['{a.alias}'] = {struct_handler_name}(o['{kn}'], {tn})"
+-                            )
+-                    else:
+-                        post_lines.append(f"    res['{a.alias}'] = o['{kn}']")
++                    target.append(f"{i}{lhs} = {src}")
+         if not pi_lines:
+             instantiation_lines = (
+                 ["  return __cl("]
+@@ -799,6 +906,9 @@ def make_dict_structure_fn(
+     .. versionchanged:: 26.1.0
+         `typing.Annotated[T, override()]` is now recognized and can be used to customize
+         unstructuring.
++    .. versionchanged:: NEXT
++        Fields overridden with `flatten` are structured from the keys of the payload
++        itself.
+     """
+ 
+     mapping = {}
+diff --git a/src/cattrs/gen/_consts.py b/src/cattrs/gen/_consts.py
+index a6dcd03..cf6128f 100644
+--- a/src/cattrs/gen/_consts.py
++++ b/src/cattrs/gen/_consts.py
+@@ -13,6 +13,7 @@ class AttributeOverride:
+     omit: bool | None = None  # Omit the field completely.
+     struct_hook: Callable[[Any, Any], Any] | None = None  # Structure hook to use.
+     unstruct_hook: Callable[[Any], Any] | None = None  # Structure hook to use.
++    flatten: bool | None = None  # Merge the field's keys into the parent dictionary.
+ 
+ 
+ neutral = AttributeOverride()
+diff --git a/src/cattrs/gen/_shared.py b/src/cattrs/gen/_shared.py
+index 967661e..963291d 100644
+--- a/src/cattrs/gen/_shared.py
++++ b/src/cattrs/gen/_shared.py
+@@ -1,14 +1,33 @@
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING, Any
++from collections.abc import Mapping
++from threading import local
++from collections.abc import Callable
++from typing import TYPE_CHECKING, Any, TypeVar
+ 
+ from attrs import NOTHING, Attribute, Factory
+ 
+-from .._compat import get_args, is_annotated, is_bare_final
++from .._compat import (
++    adapted_fields,
++    get_args,
++    get_full_type_hints,
++    get_notrequired_base,
++    get_origin,
++    has,
++    is_annotated,
++    is_bare,
++    is_bare_final,
++    is_generic,
++    is_mapping,
++    is_typeddict,
++    is_union_type,
++)
++from .._generics import deep_copy_with
+ from ..dispatch import StructureHook
+ from ..errors import StructureHandlerNotFoundError
+-from ..fns import raise_error
+-from ._consts import AttributeOverride
++from ..fns import identity, raise_error
++from ._consts import AttributeOverride, neutral
++from ._generics import generate_mapping
+ 
+ if TYPE_CHECKING:
+     from ..converters import BaseConverter
+@@ -29,6 +48,434 @@ def _annotated_override_or_default(
+     return default
+ 
+ 
++def is_flattenable(type: Any) -> bool:
++    """Can the contents of a field of this type be merged into its parent?"""
++    base = get_origin(type) or type
++    return has(base) or is_typeddict(base)
++
++
++def typeddict_fields(cl: Any) -> list[Attribute]:
++    """The keys of a TypedDict, shaped like _attrs_ attributes.
++
++    TypedDicts have no aliases and no `init` concept, so every key is reported
++    as an aliased-to-itself `init` field; keys that aren't required carry a
++    default, mirroring _attrs_ fields that may be absent from the payload.
++    """
++    required = getattr(cl, "__required_keys__", frozenset())
++    return [
++        Attribute(
++            n,
++            NOTHING if n in required else None,
++            None,
++            False,
++            False,
++            False,
++            True,
++            False,
++            type=t,
++            alias=n,
++        )
++        for n, t in get_full_type_hints(cl).items()
++    ]
++
++
++def dict_fields(cl: Any) -> list[Attribute]:
++    """The fields of a class _cattrs_ un/structures to a dictionary."""
++    return typeddict_fields(cl) if is_typeddict(cl) else adapted_fields(cl)
++
++
++def flattened_target(type: Any) -> Any:
++    """The type a flattened field's hook should be looked up by.
++
++    The `Annotated` wrapper is removed: a wrapped TypedDict is otherwise routed
++    to the TypedDict hook factory, which cannot read the wrapper's keys.
++    """
++    return type.__origin__ if is_annotated(type) else type
++
++
++def resolve_field_type(type: Any, typevar_map: Mapping[str, Any], cl: Any) -> Any:
++    """Resolve a field type into the type its hook should be looked up by."""
++    nrb = get_notrequired_base(type)
++    if nrb is not NOTHING:
++        type = nrb
++    if isinstance(type, TypeVar):
++        return typevar_map.get(type.__name__, type)
++    if is_generic(type) and not is_bare(type) and not is_annotated(type):
++        return deep_copy_with(type, typevar_map, cl)
++    return type
++
++
++def key_name(a: Attribute, override: AttributeOverride, use_alias: bool) -> str:
++    """The dictionary key a field is un/structured to and from."""
++    if override.rename is not None:
++        return override.rename
++    return a.alias if use_alias else a.name
++
++
++def flat_keys_arg(an: str) -> str:
++    """The name of the generated argument holding a flattened field's keys."""
++    return f"__c_flat_{an}"
++
++
++def known_keys_arg(
++    flat_keys: dict[str, set[str]], internal_arg_parts: dict[str, Any]
++) -> str:
++    """Register the keys claimed by named fields, and return the argument name."""
++    internal_arg_parts["__c_known"] = frozenset(
++        k for keys in flat_keys.values() for k in keys
++    )
++    return "__c_known"
++
++
++def field_source(
++    an: str,
++    kn: str,
++    override: AttributeOverride,
++    flat_keys: dict[str, set[str]],
++    catch_all: str | None,
++    allowed_fields: set[str],
++    internal_arg_parts: dict[str, Any],
++    unions: Mapping[str, tuple[list[tuple[Any, str, frozenset[str]]], bool]] = {},
++    converter: BaseConverter | None = None,
++) -> tuple[str, str | None]:
++    """Generate the expressions for reading a field out of the payload.
++
++    The first expression produces the value to be structured, the second tests
++    whether the payload contains the field at all, or is `None` if the field is
++    always present. The keys the field consumes are added to *allowed_fields*.
++    """
++    if not override.flatten:
++        allowed_fields.add(kn)
++        return f"o[{kn!r}]", f"{kn!r} in o"
++
++    if an == catch_all:
++        known_name = known_keys_arg(flat_keys, internal_arg_parts)
++        leftovers = (
++            "{__c_k: __c_v for __c_k, __c_v in o.items() "
++            f"if __c_k not in {known_name}}}"
++        )
++        return leftovers, None
++
++    keys = flat_keys[an]
++    allowed_fields |= keys
++    keys_name = flat_keys_arg(an)
++    internal_arg_parts[keys_name] = frozenset(keys)
++
++    if an in unions:
++        # Which member to build is only known once the payload is in hand.
++        plan, allows_none = unions[an]
++        reader_name = f"__c_uni_{an}"
++        internal_arg_parts[reader_name] = union_reader(plan, allows_none, converter)
++        return f"{reader_name}(o)", f"not {keys_name}.isdisjoint(o)"
++
++    return (
++        f"{{__c_k: o[__c_k] for __c_k in {keys_name} if __c_k in o}}",
++        f"not {keys_name}.isdisjoint(o)",
++    )
++
++
++def union_reader(
++    plan: list[tuple[Any, str, frozenset[str]]],
++    allows_none: bool,
++    converter: BaseConverter,
++) -> Callable[[Mapping[str, Any]], Any]:
++    """Build the member of a flattened union the payload carries.
++
++    Each member is recognized by the key it alone always carries, and is given
++    only the keys it contributes itself.
++    """
++
++    def read(o: Mapping[str, Any]) -> Any:
++        for t, discriminator, keys in plan:
++            if discriminator in o:
++                return converter.structure({k: o[k] for k in keys if k in o}, t)
++        if allows_none:
++            return None
++        raise ValueError(
++            "The payload carries no key identifying any member of the union: "
++            f"expected one of {sorted(d for _, d, _ in plan)}."
++        )
++
++    return read
++
++
++def union_writer(converter: BaseConverter) -> Callable[[Any], Mapping[str, Any]]:
++    """Emit the keys of whichever member of a flattened union the value is."""
++
++    def write(value: Any) -> Mapping[str, Any]:
++        return {} if value is None else converter.unstructure(value)
++
++    return write
++
++
++def claims_leftover_keys(cl: Any, converter: BaseConverter) -> bool:
++    """Does this class have a field collecting the keys no other field claims?
++
++    ..  versionadded:: NEXT
++    """
++    base = get_origin(cl) or cl
++    if not has(base):
++        return False
++    overrides = getattr(converter.get_structure_hook(cl), "overrides", {})
++    return (
++        field_key_names(adapted_fields(base), base, converter, overrides)[1] is not None
++    )
++
++
++_flattening = local()
++
++
++def _chain() -> list[Any]:
++    """The classes currently being flattened into each other, outermost first.
++
++    Generating the hook of a flattened class re-enters this walk, so the chain
++    has to outlive a single call to survive that round trip.
++    """
++    try:
++        return _flattening.chain
++    except AttributeError:
++        _flattening.chain = res = []
++        return res
++
++
++def flattened_overrides(
++    cl: Any, converter: BaseConverter, unstructuring: bool
++) -> Mapping[str, AttributeOverride]:
++    """The overrides the hook of a flattened class was generated with.
++
++    Generated hooks carry them, which is the only way to see overrides passed to
++    the generators directly rather than through `Annotated`.
++    """
++    hook = (
++        converter.get_unstructure_hook(cl)
++        if unstructuring
++        else converter.get_structure_hook(cl)
++    )
++    overrides = getattr(hook, "overrides", None)
++    if overrides is not None:
++        return overrides
++    default = (
++        converter._unstructure_attrs if unstructuring else converter._structure_attrs
++    )
++    if hook in (identity, default):
++        return {}
++    raise ValueError(
++        f"{cl!r} cannot be flattened: it has a hook of its own, so the keys it "
++        "uses are not known here."
++    )
++
++
++NoneType = type(None)
++
++
++def union_members(type: Any) -> tuple[list[Any], bool] | None:
++    """The members of a union, and whether `None` is among them.
++
++    Returns `None` if the type is not a union at all.
++    """
++    if not is_union_type(type):
++        return None
++    members = [a for a in get_args(type) if a is not NoneType]
++    return members, len(members) != len(get_args(type))
++
++
++def _descend(
++    t: Any, an: str, cl: Any, converter: BaseConverter, unstructuring: bool | None
++) -> tuple[set[str], set[str]]:
++    """The keys a flattened class contributes, and those it always contributes."""
++    base = get_origin(t) or t
++    chain = _chain()
++    outer = get_origin(cl) or cl
++    if base in chain or base is outer:
++        raise ValueError(
++            f"The '{an}' field of {cl!r} cannot be flattened: {base!r} is "
++            "flattened into itself."
++        )
++
++    # The chain has to be in place before the nested hook is asked for, since
++    # building it re-enters this walk.
++    chain.append(outer)
++    try:
++        # Overrides live on the nested hook, which is the only way to see the
++        # ones passed to the generators directly instead of via `Annotated`.
++        nested_overrides = (
++            flattened_overrides(t, converter, unstructuring)
++            if unstructuring is not None
++            else {}
++        )
++        nested, nested_catch_all, nested_required, _ = field_key_names(
++            dict_fields(base),
++            base,
++            converter,
++            overrides=nested_overrides,
++            typevar_map=generate_mapping(t) if is_generic(t) else {},
++            use_alias=getattr(converter, "use_alias", False),
++            unstructuring=unstructuring,
++        )
++    finally:
++        chain.pop()
++        if not chain:
++            del _flattening.chain
++
++    if nested_catch_all is not None:
++        raise ValueError(
++            f"The '{an}' field of {cl!r} cannot be flattened: {base!r} collects "
++            f"the remaining keys in its '{nested_catch_all}' field."
++        )
++    return {k for keys in nested.values() for k in keys}, nested_required
++
++
++def union_plan(
++    members: list[Any],
++    an: str,
++    cl: Any,
++    converter: BaseConverter,
++    unstructuring: bool | None,
++) -> list[tuple[Any, str, frozenset[str]]]:
++    """Pair each member of a flattened union with the key identifying it.
++
++    A member is identified by a key the payload always carries for it and that no
++    other member contributes at all; without one the union cannot be told apart.
++    """
++    contributed: list[set[str]] = []
++    always: list[set[str]] = []
++    for m in members:
++        if not is_flattenable(m):
++            raise ValueError(
++                f"The '{an}' field of {cl!r} cannot be flattened: {m!r} is not "
++                "an attrs class, a dataclass, a TypedDict or a mapping."
++            )
++        keys, required = _descend(m, an, cl, converter, unstructuring)
++        contributed.append(keys)
++        always.append(required)
++
++    res = []
++    for i, m in enumerate(members):
++        others = set().union(
++            *(keys for j, keys in enumerate(contributed) if j != i), set()
++        )
++        # Only a key this member always carries can identify it, and only if it is
++        # not one another member might carry too.
++        candidates = always[i] - others
++        if not candidates:
++            raise ValueError(
++                f"The '{an}' field of {cl!r} cannot be flattened: {m!r} has no key "
++                "of its own that the payload always carries, so it cannot be told "
++                "apart from the other members of the union."
++            )
++        res.append((m, min(candidates), frozenset(contributed[i])))
++    return res
++
++
++def field_key_names(
++    attrs: list[Attribute],
++    cl: Any,
++    converter: BaseConverter,
++    overrides: Mapping[str, AttributeOverride] = {},
++    typevar_map: Mapping[str, Any] = {},
++    use_alias: bool = False,
++    include_init_false: bool = False,
++    unstructuring: bool | None = None,
++) -> tuple[
++    dict[str, set[str]],
++    str | None,
++    set[str],
++    dict[str, tuple[list[tuple[Any, str, frozenset[str]]], bool]],
++]:
++    """Map the name of each un/structured field to the dictionary keys it uses.
++
++    A flattened field uses the keys of its own type instead of a key of its own,
++    recursively; a flattened mapping field claims no keys of its own, and is
++    returned separately as the catch-all field.
++
++    :param unstructuring: The direction a hook is being generated for, if any.
++        Flattening a class whose keys that direction cannot know is refused.
++
++    Raises a `ValueError` if the flattening is ambiguous.
++    """
++    res: dict[str, set[str]] = {}
++    catch_all: str | None = None
++    required: set[str] = set()
++    unions: dict[str, tuple[list[tuple[Any, str, frozenset[str]]], bool]] = {}
++    flattened = False
++
++    for a in attrs:
++        an = a.name
++        t = resolve_field_type(a.type, typevar_map, cl)
++        if an in overrides:
++            override = overrides[an]
++        else:
++            override = _annotated_override_or_default(t, neutral)
++
++        if override.omit:
++            continue
++        if override.omit is None and not a.init and not include_init_false:
++            continue
++
++        if not override.flatten:
++            res[an] = {(kn := key_name(a, override, use_alias))}
++            if a.default is NOTHING:
++                required.add(kn)
++            continue
++
++        flattened = True
++        if override.rename is not None:
++            raise ValueError(
++                f"The '{an}' field of {cl!r} cannot be both flattened and renamed."
++            )
++
++        if is_annotated(t):
++            t = t.__origin__
++
++        members = union_members(t)
++        if members is not None:
++            # The type arguments of the holding class reach into the members too.
++            resolved = [resolve_field_type(m, typevar_map, cl) for m in members[0]]
++            plan = union_plan(resolved, an, cl, converter, unstructuring)
++            unions[an] = (plan, members[1])
++            res[an] = {k for _, _, keys in plan for k in keys}
++            # Which member the payload carries is only known at runtime, so a union
++            # makes no key of its own required.
++            continue
++
++        # A TypedDict is a dict subclass, so classes are recognized first;
++        # otherwise one would be mistaken for a collector of leftover keys.
++        if not is_flattenable(t):
++            if is_mapping(t):
++                # This field collects whatever keys the others leave over.
++                if catch_all is not None:
++                    raise ValueError(
++                        f"The '{an}' and '{catch_all}' fields of {cl!r} both collect "
++                        "the remaining keys."
++                    )
++                catch_all = an
++                res[an] = set()
++                continue
++
++            raise ValueError(
++                f"The '{an}' field of {cl!r} cannot be flattened: {t!r} is not "
++                "an attrs class, a dataclass, a TypedDict or a mapping."
++            )
++
++        keys, member_required = _descend(t, an, cl, converter, unstructuring)
++        res[an] = keys
++        if a.default is NOTHING:
++            required |= member_required
++
++    if flattened:
++        seen: dict[str, str] = {}
++        for an, keys in res.items():
++            for k in keys:
++                if k in seen:
++                    raise ValueError(
++                        f"The '{an}' and '{seen[k]}' fields of {cl!r} both use the "
++                        f"'{k}' key when flattened."
++                    )
++                seen[k] = an
++
++    return res, catch_all, required, unions
++
++
+ def find_structure_handler(
+     a: Attribute, type: Any, c: BaseConverter, prefer_attrs_converters: bool = False
+ ) -> StructureHook | None:
+diff --git a/src/cattrs/gen/typeddicts.py b/src/cattrs/gen/typeddicts.py
+index b12a6d9..922d85d 100644
+--- a/src/cattrs/gen/typeddicts.py
++++ b/src/cattrs/gen/typeddicts.py
+@@ -25,11 +25,19 @@ from ..errors import (
+     StructureHandlerNotFoundError,
+ )
+ from ..fns import identity
+-from . import AttributeOverride
++from . import AttributeOverride, _merge_leftovers
+ from ._consts import already_generating, neutral
+ from ._generics import generate_mapping
+ from ._lc import generate_unique_filename
+-from ._shared import _annotated_override_or_default, find_structure_handler
++from ._shared import (
++    _annotated_override_or_default,
++    field_key_names,
++    field_source,
++    find_structure_handler,
++    flat_keys_arg,
++    flattened_target,
++    known_keys_arg,
++)
+ 
+ if TYPE_CHECKING:
+     from ..converters import BaseConverter
+@@ -95,6 +103,19 @@ def make_dict_unstructure_fn(
+     working_set.add(cl)
+ 
+     try:
++        flat_keys, catch_all, _, flat_unions = field_key_names(
++            attrs,
++            cl,
++            converter,
++            kwargs,
++            mapping,
++            include_init_false=True,
++            unstructuring=True,
++        )
++        catch_all_lines = []
++        if catch_all is not None:
++            known_name = known_keys_arg(flat_keys, internal_arg_parts)
++
+         # We want to short-circuit in certain cases and return the identity
+         # function.
+         # We short-circuit if all of these are true:
+@@ -125,6 +146,8 @@ def make_dict_unstructure_fn(
+                     handler = converter.unstructure
+             elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                 t = deep_copy_with(t, mapping, cl)
++            if override.flatten:
++                t = flattened_target(t)
+ 
+             if handler is None:
+                 try:
+@@ -157,9 +180,9 @@ def make_dict_unstructure_fn(
+                 lines.append(f"  res.pop({attr_name!r}, None)")
+                 continue
+ 
+-            if override.rename is not None:
+-                # We also need to pop when renaming, since we're copying
+-                # the original.
++            if override.rename is not None or override.flatten:
++                # We also need to pop when renaming or flattening, since we're
++                # copying the original.
+                 lines.append(f"  res.pop({attr_name!r}, None)")
+             kn = attr_name if override.rename is None else override.rename
+             attr_required = attr_name in req_keys
+@@ -178,6 +201,8 @@ def make_dict_unstructure_fn(
+                         handler = converter.unstructure
+                 elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                     t = deep_copy_with(t, mapping, cl)
++                if override.flatten:
++                    t = flattened_target(t)
+ 
+                 if handler is None:
+                     try:
+@@ -193,19 +218,29 @@ def make_dict_unstructure_fn(
+                 globs[unstruct_handler_name] = handler
+                 internal_arg_parts[unstruct_handler_name] = handler
+                 invoke = f"{unstruct_handler_name}(instance[{attr_name!r}])"
+-            elif override.rename is None:
++            elif override.rename is None and not override.flatten:
+                 # We're not doing anything to this attribute, so
+                 # it'll already be present in the input dict.
+                 continue
+             else:
+-                # Probably renamed, we just fetch it.
++                # Probably renamed or flattened, we just fetch it.
+                 invoke = f"instance[{attr_name!r}]"
+ 
++            if attr_name == catch_all:
++                assignment = _merge_leftovers(invoke, known_name)
++                target = catch_all_lines
++            else:
++                target = lines
++                if override.flatten:
++                    assignment = f"res.update({invoke})"
++                else:
++                    assignment = f"res[{kn!r}] = {invoke}"
++
+             if attr_required:
+                 # No default or no override.
+-                lines.append(f"  res[{kn!r}] = {invoke}")
++                target.append(f"  {assignment}")
+             else:
+-                lines.append(f"  if {attr_name!r} in instance: res[{kn!r}] = {invoke}")
++                target.append(f"  if {attr_name!r} in instance: {assignment}")
+ 
+         internal_arg_line = ", ".join([f"{i}={i}" for i in internal_arg_parts])
+         if internal_arg_line:
+@@ -217,6 +252,7 @@ def make_dict_unstructure_fn(
+             f"def {fn_name}(instance{internal_arg_line}):",
+             "  res = instance.copy()",
+             *lines,
++            *catch_all_lines,
+             "  return res",
+         ]
+         script = "\n".join(total_lines)
+@@ -312,6 +348,19 @@ def make_dict_structure_fn(
+     if _cattrs_detailed_validation == "from_converter":
+         _cattrs_detailed_validation = converter.detailed_validation
+ 
++    flat_keys, catch_all, _, flat_unions = field_key_names(
++        attrs,
++        cl,
++        converter,
++        kwargs,
++        mapping,
++        include_init_false=True,
++        unstructuring=False,
++    )
++    if catch_all is not None:
++        # No key can be unknown when a field collects the remaining ones.
++        _cattrs_forbid_extra_keys = False
++
+     if _cattrs_forbid_extra_keys:
+         globs["__c_a"] = allowed_fields
+         globs["__c_feke"] = ForbiddenExtraKeysError
+@@ -327,6 +376,9 @@ def make_dict_structure_fn(
+         )
+ 
+     lines.append("  res = o.copy()")
++    if catch_all is not None:
++        known_name = known_keys_arg(flat_keys, internal_arg_parts)
++        lines.append(f"  for __c_k in o.keys() - {known_name}: res.pop(__c_k, None)")
+ 
+     if _cattrs_detailed_validation:
+         lines.append("  errors = []")
+@@ -353,9 +405,13 @@ def make_dict_structure_fn(
+                 t = mapping.get(t.__name__, t)
+             elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                 t = deep_copy_with(t, mapping, cl)
++            if override.flatten:
++                t = flattened_target(t)
+ 
+             if is_generic(t) and not is_bare(t) and not is_annotated(t):
+                 t = deep_copy_with(t, mapping, cl)
++            if override.flatten:
++                t = flattened_target(t)
+ 
+             # For each attribute, we try resolving the type here and now.
+             # If a type is manually overwritten, this function should be
+@@ -370,10 +426,18 @@ def make_dict_structure_fn(
+             internal_arg_parts[struct_handler_name] = handler
+ 
+             kn = an if override.rename is None else override.rename
+-            allowed_fields.add(kn)
++            src, present = field_source(
++                an,
++                kn,
++                override,
++                flat_keys,
++                catch_all,
++                allowed_fields,
++                internal_arg_parts,
++            )
+             i = "  "
+-            if not attr_required:
+-                lines.append(f"{i}if {kn!r} in o:")
++            if not attr_required and present is not None:
++                lines.append(f"{i}if {present}:")
+                 i = f"{i}  "
+             lines.append(f"{i}try:")
+             i = f"{i}  "
+@@ -383,11 +447,15 @@ def make_dict_structure_fn(
+ 
+             if handler == converter._structure_call:
+                 internal_arg_parts[struct_handler_name] = t
+-                lines.append(f"{i}res[{an!r}] = {struct_handler_name}(o[{kn!r}])")
++                lines.append(f"{i}res[{an!r}] = {struct_handler_name}({src})")
+             else:
+-                lines.append(f"{i}res[{an!r}] = {struct_handler_name}(o[{kn!r}], {tn})")
++                lines.append(f"{i}res[{an!r}] = {struct_handler_name}({src}, {tn})")
+             if override.rename is not None:
+                 lines.append(f"{i}del res[{kn!r}]")
++            elif override.flatten and an != catch_all:
++                lines.append(
++                    f"{i}for __c_k in {flat_keys_arg(an)}: res.pop(__c_k, None)"
++                )
+             i = i[:-2]
+             lines.append(f"{i}except Exception as e:")
+             i = f"{i}  "
+@@ -433,6 +501,8 @@ def make_dict_structure_fn(
+                 t = mapping.get(t.__name__, t)
+             elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                 t = deep_copy_with(t, mapping, cl)
++            if override.flatten:
++                t = flattened_target(t)
+ 
+             nrb = get_notrequired_base(t)
+             if nrb is not NOTHING:
+@@ -447,23 +517,33 @@ def make_dict_structure_fn(
+                 handler = converter.get_structure_hook(t)
+ 
+             kn = an if override.rename is None else override.rename
+-            allowed_fields.add(kn)
++            src, _ = field_source(
++                an,
++                kn,
++                override,
++                flat_keys,
++                catch_all,
++                allowed_fields,
++                internal_arg_parts,
++            )
+ 
+             struct_handler_name = f"__c_structure_{ix}"
+             internal_arg_parts[struct_handler_name] = handler
+             if handler == converter._structure_call:
+                 internal_arg_parts[struct_handler_name] = t
+-                invocation_line = f"  res[{an!r}] = {struct_handler_name}(o[{kn!r}])"
++                invocation_line = f"  res[{an!r}] = {struct_handler_name}({src})"
+             else:
+                 tn = f"__c_type_{ix}"
+                 internal_arg_parts[tn] = t
+-                invocation_line = (
+-                    f"  res[{an!r}] = {struct_handler_name}(o[{kn!r}], {tn})"
+-                )
++                invocation_line = f"  res[{an!r}] = {struct_handler_name}({src}, {tn})"
+ 
+             lines.append(invocation_line)
+             if override.rename is not None:
+                 lines.append(f"  del res[{override.rename!r}]")
++            elif override.flatten and an != catch_all:
++                lines.append(
++                    f"  for __c_k in {flat_keys_arg(an)}: res.pop(__c_k, None)"
++                )
+ 
+         # The second loop is for optional args.
+         if non_required:
+@@ -485,6 +565,8 @@ def make_dict_structure_fn(
+                     t = mapping.get(t.__name__, t)
+                 elif is_generic(t) and not is_bare(t) and not is_annotated(t):
+                     t = deep_copy_with(t, mapping, cl)
++                if override.flatten:
++                    t = flattened_target(t)
+ 
+                 if override.struct_hook is not None:
+                     handler = override.struct_hook
+@@ -499,21 +581,34 @@ def make_dict_structure_fn(
+ 
+                 ian = an
+                 kn = an if override.rename is None else override.rename
+-                allowed_fields.add(kn)
+-                post_lines.append(f"  if {kn!r} in o:")
++                src, present = field_source(
++                    an,
++                    kn,
++                    override,
++                    flat_keys,
++                    catch_all,
++                    allowed_fields,
++                    internal_arg_parts,
++                )
++                i = "  "
++                if present is not None:
++                    post_lines.append(f"{i}if {present}:")
++                    i = f"{i}  "
+                 if handler == converter._structure_call:
+                     internal_arg_parts[struct_handler_name] = t
+-                    post_lines.append(
+-                        f"    res[{ian!r}] = {struct_handler_name}(o[{kn!r}])"
+-                    )
++                    post_lines.append(f"{i}res[{ian!r}] = {struct_handler_name}({src})")
+                 else:
+                     tn = f"__c_type_{ix}"
+                     internal_arg_parts[tn] = t
+                     post_lines.append(
+-                        f"    res[{ian!r}] = {struct_handler_name}(o[{kn!r}], {tn})"
++                        f"{i}res[{ian!r}] = {struct_handler_name}({src}, {tn})"
+                     )
+                 if override.rename is not None:
+                     lines.append(f"  res.pop({override.rename!r}, None)")
++                elif override.flatten and an != catch_all:
++                    post_lines.append(
++                        f"{i}for __c_k in {flat_keys_arg(an)}: res.pop(__c_k, None)"
++                    )
+ 
+         if _cattrs_forbid_extra_keys:
+             post_lines += [
+diff --git a/src/cattrs/strategies/_unions.py b/src/cattrs/strategies/_unions.py
+index b69ba76..a9efc15 100644
+--- a/src/cattrs/strategies/_unions.py
++++ b/src/cattrs/strategies/_unions.py
+@@ -5,6 +5,7 @@ from attrs import NOTHING, NothingType
+ 
+ from .. import BaseConverter
+ from .._compat import get_newtype_base, is_literal, is_subclass, is_union_type
++from ..gen._shared import claims_leftover_keys
+ from ..typealiases import get_type_alias_base, is_type_alias
+ 
+ __all__ = [
+@@ -57,6 +58,13 @@ def configure_tagged_union(
+     exact_cl_unstruct_hooks = {}
+     cl_to_tag = {}
+ 
++    # The tag isn't part of a member's data, so it has to be taken out of the
++    # payload when a member would otherwise sweep it up with the leftover keys.
++    members = args if default is NOTHING else (*args, default)
++    remove_tag = getattr(converter, "forbid_extra_keys", False) or any(
++        claims_leftover_keys(cl, converter) for cl in members
++    )
++
+     if default is not NOTHING:
+         default_handler = converter.get_structure_hook(default)
+ 
+@@ -66,7 +74,7 @@ def configure_tagged_union(
+         tag_to_hook = defaultdict(lambda: structure_default)
+         cl_to_tag = defaultdict(lambda: default)
+ 
+-        if getattr(converter, "forbid_extra_keys", False):
++        if remove_tag:
+ 
+             def structure_tagged_union(
+                 val: dict,
+@@ -96,7 +104,7 @@ def configure_tagged_union(
+                 return _dh(val, _default)
+ 
+     else:
+-        if getattr(converter, "forbid_extra_keys", False):
++        if remove_tag:
+ 
+             def structure_tagged_union(
+                 val: dict, _, _tag_to_cl=tag_to_hook, _tag_name=tag_name

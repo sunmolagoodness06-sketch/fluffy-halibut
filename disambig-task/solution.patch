@@ -1,0 +1,112 @@
+diff --git a/HISTORY.md b/HISTORY.md
+index e7b91f7..bee812a 100644
+--- a/HISTORY.md
++++ b/HISTORY.md
+@@ -13,6 +13,7 @@ Our backwards-compatibility policy can be found [here](https://github.com/python
+ 
+ ## NEXT (UNRELEASED)
+ 
++- Disambiguate unions of _attrs_ classes by the whole set of keys a payload carries when no member has a field unique to it, instead of refusing the union. Unions are now only refused when a payload could genuinely be read as two different members.
+ - Fix `Counter` keys not being unstructured with the key type's own hook; the single-type-arg branch passed the whole type-args tuple to the key hook lookup instead of the key type.
+   ([#768](https://github.com/python-attrs/cattrs/pull/768))
+ - Fix `create_default_dis_func <cattrs.disambiguators.create_default_dis_func>` (aka `create_uniq_field_dis_func`) failing to disambiguate valid unions depending on the order of the member classes; unique fields are now resolved iteratively to a fixpoint.
+diff --git a/docs/unions.md b/docs/unions.md
+index c4c43d6..0ec0a68 100644
+--- a/docs/unions.md
++++ b/docs/unions.md
+@@ -17,6 +17,16 @@ Given a union of several _attrs_ classes and/or dataclasses, the default union s
+ First, it will look for `Literal` fields.
+ If _all members_ of the union contain a literal field, _cattrs_ will generate a disambiguation function based on the field.
+ 
++If that doesn't apply, _cattrs_ looks for a field unique to each member.
++Failing that, members are told apart by the whole set of keys a payload carries:
++a member is a possible reading of a payload when the payload carries no key that member doesn't declare, and carries every key the member always has.
++Three classes carrying `x` and `y`, `x` and `z`, and `y` and `z` have no unique field between them, but no payload is ever in doubt.
++
++A union is only refused when some payload could be read as two different members, which is reported as a `TypeError` naming the members that clash.
++
++.. versionchanged:: NEXT
++   Unions whose members share all their fields are disambiguated by the keys a payload carries, instead of being refused.
++
+ ```python
+ from typing import Literal
+ 
+diff --git a/src/cattrs/disambiguators.py b/src/cattrs/disambiguators.py
+index f020c84..add8584 100644
+--- a/src/cattrs/disambiguators.py
++++ b/src/cattrs/disambiguators.py
+@@ -166,11 +166,9 @@ def create_default_dis_func(
+     # single fallback (tried when no unique key matches). More than one such
+     # class is a genuine ambiguity.
+     if len(remaining) > 1:
+-        raise TypeError(
+-            "Could not disambiguate between "
+-            + ", ".join(repr(c_a[0]) for c_a in remaining)
+-            + ": no unique non-default attributes"
+-        )
++        # No field tells these members apart on its own, but the whole set of keys
++        # a payload carries usually still does.
++        return _create_key_set_dis_func(classes, overrides)
+     fallback = remaining[0][0] if remaining else None
+ 
+     if fallback is None:
+@@ -199,6 +197,59 @@ def create_default_dis_func(
+ create_uniq_field_dis_func = create_default_dis_func
+ 
+ 
++def _key_sets(
++    cl: type[Any], overrides: dict[str, AttributeOverride]
++) -> tuple[frozenset[str], frozenset[str]]:
++    """The keys a class declares, and the subset of them a payload always carries."""
++    declared = set()
++    always = set()
++    for at in adapted_fields(get_origin(cl) or cl):
++        override = overrides.get(at.name)
++        if override is not None and override.omit:
++            continue
++        declared.add(kn := _overriden_name(at, override))
++        if at.default in (NOTHING, MISSING):
++            always.add(kn)
++    return frozenset(declared), frozenset(always)
++
++
++def _create_key_set_dis_func(
++    classes: tuple[type[Any], ...], overrides: list[dict[str, AttributeOverride]]
++) -> Callable[[Mapping[Any, Any]], type | None]:
++    """Disambiguate by the whole set of keys a payload carries.
++
++    A member is a possible reading of a payload when the payload carries no key the
++    member doesn't declare, and carries every key the member always has.
++    """
++    key_sets = [_key_sets(cl, o) for cl, o in zip(classes, overrides)]
++
++    # Two members can be read from one payload exactly when each one's always-present
++    # keys are all declared by the other; the payload of their combined always-present
++    # keys is then a reading of both.
++    for ix, (declared, always) in enumerate(key_sets):
++        for jx in range(ix + 1, len(key_sets)):
++            other_declared, other_always = key_sets[jx]
++            if always <= other_declared and other_always <= declared:
++                raise TypeError(
++                    "Could not disambiguate between "
++                    f"{classes[ix]!r} and {classes[jx]!r}: a payload can be read "
++                    "as either"
++                )
++
++    candidates = tuple(zip(classes, key_sets))
++
++    def dis_func(data: Mapping[Any, Any]) -> type | None:
++        if not isinstance(data, Mapping):
++            raise ValueError("Only input mappings are supported")
++        keys = data.keys()
++        for cl, (declared, always) in candidates:
++            if keys <= declared and always <= keys:
++                return cl
++        raise ValueError(f"Couldn't disambiguate: no member matches the keys {set(keys)}")
++
++    return dis_func
++
++
+ def _overriden_name(at: Attribute, override: AttributeOverride | None) -> str:
+     if override is None or override.rename is None:
+         return at.name
